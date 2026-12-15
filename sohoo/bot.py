@@ -10,6 +10,7 @@ from typing import List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
+import objc
 
 from .ai_advisor import AIConfig, AIDecisionAdvisor
 from .cards import Card, CardRecognizer
@@ -84,6 +85,12 @@ RESET_STATES = {
 END_STATES = RESET_STATES
 EXIT_TIMEOUT = 25.0
 MAX_LEVEL_CLICKS = 40
+# Human-like delay before executing the AI decision.  It scales with the chips
+# at risk relative to our remaining stack, but is capped so the 10s game timer
+# still has time for the click (and the bet-sizing panel for a raise).
+TURN_ACTION_BUDGET = 8.5
+ACTION_DELAY_RESERVE_SIMPLE = 1.2
+ACTION_DELAY_RESERVE_RAISE = 1.6
 
 
 @dataclass
@@ -167,6 +174,9 @@ class Bot:
         self.turn_deadline: Optional[float] = None
         self.bar_visible = False
         self.turn_clicks = 0
+        self.action_delay_min = 1.0
+        self.action_delay_max = 6.0
+        self.action_delay_applied = False
         self.active_no_bar_since: Optional[float] = None
         self.last_raise_context = None
         self.acted_this_hand = False
@@ -286,6 +296,7 @@ class Bot:
         self.turn_deadline = None
         self.bar_visible = False
         self.turn_clicks = 0
+        self.action_delay_applied = False
         self.active_no_bar_since = None
         self.last_raise_context = None
         self.pending_raise = None
@@ -334,6 +345,7 @@ class Bot:
         self.current_turn_sig = None
         self.bar_visible = False
         self.turn_clicks = 0
+        self.action_delay_applied = False
         self.active_no_bar_since = None
         self.last_raise_context = None
         self.pending_raise = None
@@ -402,7 +414,8 @@ class Bot:
                     self._log(logging.ERROR, "global timeout reached; stopping bot")
                     break
                 try:
-                    self.step()
+                    with objc.autorelease_pool():
+                        self.step()
                     self._consecutive_errors = 0
                 except Exception:
                     self._consecutive_errors += 1
@@ -688,6 +701,7 @@ class Bot:
         self.turn_deadline = None
         self.bar_visible = False
         self.turn_clicks = 0
+        self.action_delay_applied = False
         # Clear a pending raise if the bet panel never appeared.
         if self.pending_raise is not None and now - self.pending_raise.since > 2.0:
             self._log(logging.INFO, "raise flow finished; clearing pending raise")
@@ -758,8 +772,12 @@ class Bot:
                     if y0 > cutoff:
                         continue
                     merged.append(TextItem(it.text, it.confidence, x0, y0, x1, y1))
-            except Exception:
-                LOG.exception("high-resolution position OCR failed")
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException:
+                # The 2x pass is optional; never let a Vision failure crash the
+                # automation loop.  The normal 1x OCR results are still used.
+                LOG.exception("high-resolution position OCR failed; continuing with 1x OCR")
         self._pos_items_frame = frame
         self._pos_items_cache = merged
         self._pos_items_high_res = high_res
@@ -809,19 +827,90 @@ class Bot:
             "dealer_seat": positions.dealer_seat,
         }
 
+    def _strategy_delay_seconds(self, decision, bar, pot, my_stack):
+        """Delay before executing an AI decision, scaled by stack at risk.
+
+        Small calls (or folds/checks) use the minimum 1s; calls/escalations
+        committing the whole stack use the maximum 6s.  A raise is estimated
+        from its pot-based preset.
+        """
+        min_delay = max(0.0, float(self.action_delay_min))
+        max_delay = max(min_delay, float(self.action_delay_max))
+        if my_stack is None or my_stack <= 0:
+            return min_delay
+        stack = float(my_stack)
+        risk = 0.0
+        if decision.action == "check_call":
+            if bar.call_kind == "call_allin":
+                risk = stack
+            elif bar.call_amount is not None and bar.call_amount > 0:
+                risk = float(bar.call_amount)
+        elif decision.action == "raise":
+            if decision.preset == "ALL IN" or bar.raise_is_allin:
+                risk = stack
+            else:
+                factor = {"1/2底池": 0.5, "全底池": 1.0, "2倍底池": 2.0}.get(
+                    decision.preset
+                )
+                call = float(bar.call_amount or 0.0)
+                risk = call + (factor * float(pot or 0.0) if factor is not None else 0.0)
+        ratio = max(0.0, min(1.0, risk / stack))
+        return min_delay + (max_delay - min_delay) * ratio
+
+    def _apply_action_delay(self, decision, bar, pot, my_stack, now):
+        """Sleep like a human about to execute the AI decision.
+
+        The sleep is deliberately capped against the turn deadline so a slow
+        AI response or a raise's bet-sizing panel cannot make us miss the
+        game's 10s timer.
+        """
+        if self.action_delay_applied:
+            return now
+        desired = self._strategy_delay_seconds(decision, bar, pot, my_stack)
+        cap = None
+        if self.turn_deadline is not None:
+            reserve = (
+                ACTION_DELAY_RESERVE_RAISE
+                if decision.action == "raise"
+                else ACTION_DELAY_RESERVE_SIMPLE
+            )
+            cap = max(0.0, self.turn_deadline - now - reserve)
+        actual = desired if cap is None else min(desired, cap)
+        if cap is not None and actual < desired - 0.01:
+            self._log(
+                logging.INFO,
+                "THINK delay capped %.2fs -> %.2fs (turn budget)",
+                desired,
+                actual,
+            )
+        if actual > 0:
+            time.sleep(actual)
+        self._log(
+            logging.INFO,
+            "THINK delay %.2fs (action=%s, call=%s, stack=%s)",
+            actual,
+            decision.action,
+            f"{bar.call_amount:,.0f}" if bar.call_amount is not None else "?",
+            f"{my_stack:,.0f}" if my_stack is not None else "?",
+        )
+        self.action_delay_applied = True
+        return time.monotonic()
+
     def _handle_my_turn(self, bar: ActionBar, items, frame, width, height, now):
         sig = self._bar_sig(bar)
         if not self.bar_visible:
             self.bar_visible = True
             self.current_turn_sig = sig
-            self.turn_deadline = now + 5.5
+            self.turn_deadline = now + TURN_ACTION_BUDGET
             self.turn_clicks = 0
+            self.action_delay_applied = False
         elif sig != self.current_turn_sig:
             if now - self.acted_at > 1.2 and self.turn_clicks > 0:
                 # A new street/decision appeared without an observed gap.
                 self.current_turn_sig = sig
-                self.turn_deadline = now + 6.0
+                self.turn_deadline = now + TURN_ACTION_BUDGET
                 self.turn_clicks = 0
+                self.action_delay_applied = False
             else:
                 self.current_turn_sig = sig
         if self.acted_at and now - self.acted_at < 1.2:
@@ -838,6 +927,9 @@ class Bot:
             # check/call option).  Respect the offered options instead of
             # waiting for a button that does not exist.
             self._log(logging.INFO, "only fold is available; folding")
+            now = self._apply_action_delay(
+                Decision("fold"), bar, None, None, time.monotonic()
+            )
             if bar.fold is not None:
                 self._click_item(bar.fold, width, height, "fold (only option)")
                 self.last_action_desc = "fold (only option)"
@@ -971,6 +1063,10 @@ class Bot:
             self.turn_clicks += 1
             self.acted_this_hand = True
             return
+
+        now = self._apply_action_delay(
+            decision, bar, pot, my_stack, time.monotonic()
+        )
 
         if decision.action == "fold":
             target = bar.fold or bar.call

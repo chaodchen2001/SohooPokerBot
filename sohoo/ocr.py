@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import re
+import time
 from typing import Iterable, List, Optional, Sequence
 
 import cv2
+import objc
 import Vision
 from Foundation import NSData, NSURL
+
+LOG = logging.getLogger("sohoo.ocr")
 
 
 @dataclass
@@ -38,14 +43,17 @@ class TextItem:
 
 class OCR:
     def __init__(self, languages: Sequence[str] = ("zh-Hant", "en-US")):
-        self._request = Vision.VNRecognizeTextRequest.alloc().init()
-        self._request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
-        self._request.setRecognitionLanguages_(list(languages))
-        self._request.setUsesLanguageCorrection_(False)
+        self.languages = list(languages)
 
-    def _recognize_handler(self, handler, width: int, height: int) -> List[TextItem]:
-        handler.performRequests_error_([self._request], None)
-        results = self._request.results() or []
+    def _new_request(self):
+        request = Vision.VNRecognizeTextRequest.alloc().init()
+        request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+        request.setRecognitionLanguages_(list(self.languages))
+        request.setUsesLanguageCorrection_(False)
+        return request
+
+    @staticmethod
+    def _items_from_results(results, width: int, height: int) -> List[TextItem]:
         items: List[TextItem] = []
         for obs in results:
             candidates = obs.topCandidates_(1)
@@ -69,11 +77,48 @@ class OCR:
             )
         return items
 
+    def _perform(self, make_handler, width: int, height: int) -> List[TextItem]:
+        """Run Vision with a fresh request and handler, inside an autorelease pool.
+
+        A long-lived VNRecognizeTextRequest retains results and Vision state
+        between calls.  Reusing one request for an entire session eventually
+        caused the high-resolution position pass to fail inside
+        ``performRequests``.  Building a fresh request/handler for each
+        recognition (and draining PyObjC's autoreleased objects per call) keeps
+        memory bounded and makes one failed attempt safely retryable.
+        """
+        last_error: Optional[BaseException] = None
+        for attempt in range(2):
+            try:
+                with objc.autorelease_pool():
+                    handler = make_handler()
+                    request = self._new_request()
+                    handler.performRequests_error_([request], None)
+                    results = request.results() or []
+                    return self._items_from_results(results, width, height)
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as exc:
+                last_error = exc
+                LOG.warning("Vision OCR attempt %d failed: %s", attempt + 1, exc)
+                if attempt == 0:
+                    time.sleep(0.05)
+        if last_error is not None:
+            if isinstance(last_error, Exception):
+                raise last_error
+            # Keep a non-Exception Vision object exception from escaping the
+            # optional high-resolution pass; the normal automation loop can
+            # treat it as a retryable OCR failure.
+            raise RuntimeError("Vision OCR failed") from last_error
+        raise RuntimeError("Vision OCR failed without an exception")
+
     def recognize(self, path: str, width: int, height: int) -> List[TextItem]:
-        handler = Vision.VNImageRequestHandler.alloc().initWithURL_options_(
-            NSURL.fileURLWithPath_(path), {}
-        )
-        return self._recognize_handler(handler, width, height)
+        def make_handler():
+            return Vision.VNImageRequestHandler.alloc().initWithURL_options_(
+                NSURL.fileURLWithPath_(path), {}
+            )
+
+        return self._perform(make_handler, width, height)
 
     def recognize_frame(
         self,
@@ -93,9 +138,13 @@ class OCR:
         )
         if not ok:
             raise RuntimeError("failed to encode frame for OCR")
-        data = NSData.dataWithBytes_length_(encoded.tobytes(), len(encoded))
-        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
-        return self._recognize_handler(handler, width, height)
+        encoded_bytes = encoded.tobytes()
+
+        def make_handler():
+            data = NSData.dataWithBytes_length_(encoded_bytes, len(encoded_bytes))
+            return Vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
+
+        return self._perform(make_handler, width, height)
 
 
 # --------------------------------------------------------------------- helpers
