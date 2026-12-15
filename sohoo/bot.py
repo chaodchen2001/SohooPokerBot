@@ -175,7 +175,7 @@ class Bot:
         self.bar_visible = False
         self.turn_clicks = 0
         self.action_delay_min = 1.0
-        self.action_delay_max = 6.0
+        self.action_delay_max = 4.0
         self.action_delay_applied = False
         self.active_no_bar_since: Optional[float] = None
         self.last_raise_context = None
@@ -831,7 +831,7 @@ class Bot:
         """Delay before executing an AI decision, scaled by stack at risk.
 
         Small calls (or folds/checks) use the minimum 1s; calls/escalations
-        committing the whole stack use the maximum 6s.  A raise is estimated
+        committing the whole stack use the maximum 4s.  A raise is estimated
         from its pot-based preset.
         """
         min_delay = max(0.0, float(self.action_delay_min))

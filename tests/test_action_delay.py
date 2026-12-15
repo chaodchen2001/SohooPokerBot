@@ -26,7 +26,7 @@ class ActionDelayTests(unittest.TestCase):
 
         self.bot = Bot.__new__(Bot)
         self.bot.action_delay_min = 1.0
-        self.bot.action_delay_max = 6.0
+        self.bot.action_delay_max = 4.0
         self.bot.action_delay_applied = False
         self.bot.turn_deadline = None
 
@@ -49,19 +49,19 @@ class ActionDelayTests(unittest.TestCase):
             self.bot._strategy_delay_seconds(
                 Decision("check_call"), make_bar("call", 20_000), 50_000, 2_000_000
             ),
-            1.05,
+            1.03,
         )
         self.assertAlmostEqual(
             self.bot._strategy_delay_seconds(
                 Decision("check_call"), make_bar("call", 1_000_000), 50_000, 2_000_000
             ),
-            3.5,
+            2.5,
         )
         self.assertAlmostEqual(
             self.bot._strategy_delay_seconds(
                 Decision("check_call"), make_bar("call", 2_000_000), 50_000, 2_000_000
             ),
-            6.0,
+            4.0,
         )
 
     def test_allin_call_or_raise_uses_maximum(self):
@@ -69,13 +69,13 @@ class ActionDelayTests(unittest.TestCase):
             self.bot._strategy_delay_seconds(
                 Decision("check_call"), make_bar("call_allin", 2_000_000), 50_000, 2_000_000
             ),
-            6.0,
+            4.0,
         )
         self.assertAlmostEqual(
             self.bot._strategy_delay_seconds(
                 Decision("raise", "ALL IN"), make_bar("call", 0.0), 50_000, 2_000_000
             ),
-            6.0,
+            4.0,
         )
         self.assertAlmostEqual(
             self.bot._strategy_delay_seconds(
@@ -84,7 +84,7 @@ class ActionDelayTests(unittest.TestCase):
                 50_000,
                 2_000_000,
             ),
-            6.0,
+            4.0,
         )
 
     def test_raise_risk_uses_pot_preset_and_caps_at_stack(self):
@@ -95,7 +95,7 @@ class ActionDelayTests(unittest.TestCase):
                 1_000_000,
                 2_000_000,
             ),
-            4.75,
+            3.25,
         )
         self.assertAlmostEqual(
             self.bot._strategy_delay_seconds(
@@ -104,7 +104,7 @@ class ActionDelayTests(unittest.TestCase):
                 2_000_000,
                 2_000_000,
             ),
-            6.0,
+            4.0,
         )
 
     def test_missing_stack_falls_back_to_minimum(self):
