@@ -1,0 +1,1448 @@
+"""Main automation loop for the Sohoo poker stability test."""
+from __future__ import annotations
+
+import logging
+import os
+import random
+import tempfile
+import time
+from dataclasses import dataclass
+from typing import List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+
+from .advisor import Decision, OpenSpielAdvisor
+from .cards import Card, CardRecognizer
+from .mirror import Mirror
+from .ocr import OCR, TextItem, compact, joined_text, parse_amount_text
+from .positions import TablePositions, read_table_positions
+from .screen import (
+    action_bar_is_active,
+    STATE_BACK,
+    STATE_BET,
+    STATE_CHAT,
+    STATE_CONFIRM,
+    STATE_EMOTE,
+    STATE_GAME,
+    STATE_LEAVE,
+    STATE_LEVEL,
+    STATE_LOBBY,
+    STATE_SEAT,
+    STATE_PROFILE,
+    STATE_UNKNOWN,
+    STATE_WAITING,
+    ActionBar,
+    classify,
+    parse_action_bar,
+    parse_bet_panel,
+    parse_blind,
+    parse_pot,
+)
+from .social import PxRect, SocialManager, SpatialClicker
+
+LOG = logging.getLogger("sohoo")
+
+# Normalised rectangles for UI elements that have no readable text.
+BACK_BUTTON = PxRect(0.045, 0.094, 0.109, 0.189)
+CHAT_BUTTON = PxRect(0.044, 0.226, 0.098, 0.318)
+SELF_AVATAR = PxRect(0.295, 0.640, 0.392, 0.760)
+SEAT_BUTTON = PxRect(0.628, 0.735, 0.700, 0.810)
+LEVEL_MINUS = PxRect(0.173, 0.586, 0.202, 0.638)
+LEVEL_PLUS = PxRect(0.798, 0.586, 0.827, 0.638)
+CLOSE_OVERLAY_POINT = PxRect(0.73, 0.16, 0.80, 0.25)
+PROFILE_CLOSE = PxRect(0.282, 0.132, 0.314, 0.178)
+
+# Only narrow inert gaps between the avatars/buttons are used.  Wider regions
+# (especially beside the left seat) can hit a player avatar and open a profile.
+SAFE_IDLE_RECTS = [
+    PxRect(0.205, 0.11, 0.255, 0.33),   # background left of top-left avatar
+    PxRect(0.745, 0.11, 0.795, 0.33),   # background right of top-right avatar
+    PxRect(0.235, 0.40, 0.270, 0.54),   # gap between left and top-left seats
+    PxRect(0.730, 0.40, 0.755, 0.54),   # gap between top-right and right seats
+    PxRect(0.295, 0.42, 0.330, 0.56),   # felt left of community cards
+    PxRect(0.675, 0.42, 0.705, 0.56),   # felt right of community cards
+]
+
+RESET_STATES = {
+    STATE_WAITING,
+    STATE_SEAT,
+    STATE_LOBBY,
+    STATE_LEVEL,
+    STATE_BACK,
+    STATE_LEAVE,
+}
+END_STATES = RESET_STATES
+EXIT_TIMEOUT = 25.0
+MAX_LEVEL_CLICKS = 40
+
+
+@dataclass
+class PendingRaise:
+    preset: Optional[str]
+    since: float
+
+
+class Bot:
+    def __init__(
+        self,
+        level_bb: int,
+        hands: int,
+        *,
+        dry_run: bool = False,
+        debug: bool = False,
+        debug_dir: Optional[str] = None,
+        social: bool = True,
+        entropy: bool = True,
+        seed: Optional[int] = None,
+        max_minutes: float = 30.0,
+        aggression: str = "normal",
+    ):
+        self.level_bb = int(level_bb)
+        self.goal_hands = int(hands)
+        self.dry_run = dry_run
+        self.debug = debug
+        self.debug_dir = debug_dir
+        self.max_seconds = max_minutes * 60.0
+        self.seed = seed
+        self.rng = random.Random(seed)
+        self.mirror = Mirror()
+        self.ocr = OCR()
+        self.cards = CardRecognizer()
+        self.aggression = aggression
+        self.advisor = OpenSpielAdvisor(self.level_bb, aggression=aggression)
+        self.clicker = SpatialClicker(seed=seed)
+        self.social = SocialManager(enabled=social, seed=seed)
+        self.entropy_enabled = entropy
+        self.social_enabled = social
+
+        self.hand_count = 0
+        self.hand_counted = False
+        self.hand_positions: Optional[TablePositions] = None
+        self.current_hole: Optional[Tuple[Card, Card]] = None
+        self.current_board: Optional[List[Card]] = None
+        self.board_ignore_until = 0.0
+        self.new_hand_candidate_key = None
+        self.new_hand_frames = 0
+        self.current_hand_started_at = 0.0
+        self.final_hand_deadline: Optional[float] = None
+        self.at_table = False
+        self.last_state: Optional[str] = None
+        self.done = False
+        self.exiting = False
+        self.exit_started_at = 0.0
+        self.ui_goal: Optional[str] = None  # switch | exit
+        self.ui_switched_at = 0.0
+
+        # turn / action state
+        self.acted_signature = None
+        self.acted_at = 0.0
+        self.acted_retries = 0
+        self.current_turn_sig = None
+        self.turn_deadline: Optional[float] = None
+        self.bar_visible = False
+        self.turn_clicks = 0
+        self.active_no_bar_since: Optional[float] = None
+        self.last_raise_context = None
+        self.acted_this_hand = False
+        self.pending_raise: Optional[PendingRaise] = None
+        self.panel_acted_at = 0.0
+        self.panel_preset_clicked = False
+        self.panel_confirm_clicked = False
+        self.panel_click_index = 0
+        self.panel_seen = False
+        self.bet_phase = 0
+        self.bet_chosen: Optional[str] = None
+        self.bet_initial_target: Optional[float] = None
+        self.bet_max_amount: Optional[float] = None
+        self.bet_preset_click_at = 0.0
+        self.bet_confirm_click_at = 0.0
+        self.bet_fallback_at = 0.0
+        self.bet_last_target: Optional[float] = None
+        self.last_action_desc = ""
+
+        # navigation state
+        self.lobby_click_at = 0.0
+        self.level_click_at = 0.0
+        self.level_click_value: Optional[float] = None
+        self.level_click_count = 0
+        self.level_last_value: Optional[float] = None
+        self.start_click_at = 0.0
+        self.seat_prompt_since: Optional[float] = None
+        self.seat_click_count = 0
+        self.seat_last_click_at = 0.0
+        self.switch_attempts = 0
+        self.seat_filled_notice = ""
+        self.nav_last_click_at = 0.0
+        self.menu_click_at = 0.0
+
+        # social / entropy timers
+        self.next_idle_at = time.monotonic() + 10.0
+        self.next_social_retry_at = 0.0
+        self.social_sequence = False
+        self.social_in_progress = False
+        self.profile_close_attempts = 0
+        self.debug_seq = 0
+        self._consecutive_errors = 0
+        self._last_unknown_log = 0.0
+        self._last_state_log = 0.0
+
+    # ------------------------------------------------------------------ utils
+    def _log(self, level: int, msg: str, *args):
+        LOG.log(level, msg, *args)
+
+    def _save_debug(self, frame, tag: str):
+        if not self.debug or not self.debug_dir:
+            return
+        try:
+            os.makedirs(self.debug_dir, exist_ok=True)
+            self.debug_seq += 1
+            path = os.path.join(self.debug_dir, f"{self.debug_seq:04d}_{tag}.png")
+            cv2.imwrite(path, frame)
+        except Exception:
+            pass
+
+    def _click_rect(self, rect: PxRect, label: str):
+        nx, ny = self.clicker.jitter_inside_button(rect.x0, rect.y0, rect.x1, rect.y1)
+        if self.dry_run:
+            self._log(logging.INFO, "DRY-RUN click %s at (%.3f, %.3f)", label, nx, ny)
+        else:
+            self.mirror.click_norm(nx, ny)
+        self.clicker.record(nx, ny)
+        self._log(logging.INFO, "click %s at (%.3f, %.3f) entropy=%.2f", label, nx, ny, self.clicker.entropy())
+
+    def _click_item(self, item, width: int, height: int, label: str):
+        rect = PxRect(item.x0 / width, item.y0 / height, item.x1 / width, item.y1 / height)
+        self._click_rect(rect, label)
+
+    def _click_item_center(self, item, label: str):
+        # used when the text item is very small; jittering inside the text box
+        # is still safe and keeps click coordinates dispersed
+        nx = item.cx
+        ny = item.cy
+        if self.dry_run:
+            self._log(logging.INFO, "DRY-RUN click %s at (%.3f, %.3f)", label, nx, ny)
+        else:
+            self.mirror.click_norm(nx, ny)
+        self.clicker.record(nx, ny)
+
+    def _find_item(self, items, needles, *, x0=None, x1=None, y0=None, y1=None, width=None, height=None):
+        for it in items:
+            t = compact(it.text)
+            if not any(n in t for n in needles):
+                continue
+            if width is not None:
+                if x0 is not None and it.cx < x0 * width:
+                    continue
+                if x1 is not None and it.cx > x1 * width:
+                    continue
+            if height is not None:
+                if y0 is not None and it.cy < y0 * height:
+                    continue
+                if y1 is not None and it.cy > y1 * height:
+                    continue
+            return it
+        return None
+
+    # ------------------------------------------------------------- state reset
+    def _reset_hand_state(self):
+        self.hand_counted = False
+        self.acted_this_hand = False
+        self.acted_signature = None
+        self.acted_at = 0.0
+        self.acted_retries = 0
+        self.current_turn_sig = None
+        self.turn_deadline = None
+        self.bar_visible = False
+        self.turn_clicks = 0
+        self.active_no_bar_since = None
+        self.last_raise_context = None
+        self.pending_raise = None
+        self.hand_positions = None
+        self.current_hole = None
+        self.current_board = None
+        self.new_hand_candidate_key = None
+        self.new_hand_frames = 0
+        self.hero_allin = False
+        self._pos_items_frame = None
+        self._pos_items_cache = None
+        self.final_hand_deadline = None
+        self.panel_acted_at = 0.0
+        self.panel_preset_clicked = False
+        self.panel_confirm_clicked = False
+        self.panel_click_index = 0
+        self.panel_seen = False
+        self._reset_bet_flow()
+
+    def _reset_bet_flow(self):
+        self.bet_phase = 0
+        self.bet_chosen = None
+        self.bet_initial_target = None
+        self.bet_max_amount = None
+        self.bet_preset_click_at = 0.0
+        self.bet_confirm_click_at = 0.0
+        self.bet_fallback_at = 0.0
+        self.bet_last_target = None
+        self.panel_seen = False
+
+    def _start_hand(self, hole: Tuple[Card, Card], board: List[Card], now: float):
+        self.hand_count += 1
+        self.hand_counted = True
+        self.current_hole = hole
+        # A new hand always starts preflop; the board is empty.  Ignore any
+        # stale board cards that may still be fading out for a moment.
+        self.current_board = []
+        self.board_ignore_until = now + 1.0
+        self.current_hand_started_at = now
+        self.acted_signature = None
+        self.acted_at = 0.0
+        self.acted_retries = 0
+        self.acted_this_hand = False
+        self.turn_deadline = None
+        self.current_turn_sig = None
+        self.bar_visible = False
+        self.turn_clicks = 0
+        self.active_no_bar_since = None
+        self.last_raise_context = None
+        self.pending_raise = None
+        self.hand_positions = None
+        self.new_hand_candidate_key = None
+        self.new_hand_frames = 0
+        self.hero_allin = False
+        self._pos_items_frame = None
+        self._pos_items_cache = None
+        self._reset_bet_flow()
+        self.switch_attempts = 0
+        self.social.plan_for_hand(self.hand_count, self.goal_hands)
+        if self.hand_count >= self.goal_hands:
+            self.final_hand_deadline = now + 240.0
+        self._log(
+            logging.INFO,
+            "=== HAND %d/%d started: %s %s ===",
+            self.hand_count,
+            self.goal_hands,
+            hole[0],
+            hole[1],
+        )
+
+    # --------------------------------------------------------------- automation
+    def run(self) -> bool:
+        self._log(
+            logging.INFO,
+            "sohoo starting: level=%s (big blind %s), hands=%d, social=%s, entropy=%s, aggression=%s",
+            self.level_bb,
+            self.level_bb,
+            self.goal_hands,
+            self.social_enabled,
+            self.entropy_enabled,
+            self.aggression,
+        )
+        started = time.monotonic()
+        while not self.done:
+            if time.monotonic() - started > self.max_seconds:
+                self._log(logging.ERROR, "global timeout reached; stopping bot")
+                break
+            try:
+                self.step()
+                self._consecutive_errors = 0
+            except Exception:
+                self._consecutive_errors += 1
+                LOG.exception("error in step (consecutive=%d)", self._consecutive_errors)
+                if self._consecutive_errors >= 6:
+                    self._log(logging.ERROR, "too many consecutive errors; stopping")
+                    break
+                time.sleep(0.8)
+            time.sleep(0.10)
+        self._log(
+            logging.INFO,
+            "sohoo finished: hands=%d/%d clicks=%d spatial_entropy=%.3f bits social=%s",
+            self.hand_count,
+            self.goal_hands,
+            self.clicker.total,
+            self.clicker.entropy(),
+            self.social.sent_count,
+        )
+        return self.hand_count >= self.goal_hands
+
+    def step(self):
+        now = time.monotonic()
+        path = self.mirror.capture()
+        frame = cv2.imread(path)
+        if frame is None:
+            raise RuntimeError("captured frame could not be read")
+        height, width = frame.shape[:2]
+        items = self.ocr.recognize(path, width, height)
+        state = classify(items, width, height)
+        hole = self.cards.read_hole(frame)
+        board = self.cards.read_board(frame)
+
+        if state == STATE_UNKNOWN and self.at_table:
+            state = STATE_GAME
+        if state != self.last_state:
+            self._log(
+                logging.INFO,
+                "state: %s -> %s (hand %d, %.1fs)",
+                self.last_state,
+                state,
+                self.hand_count,
+                now - self.current_hand_started_at if self.current_hand_started_at else 0,
+            )
+            self._save_debug(frame, f"state_{state}")
+            if state != STATE_SEAT:
+                self.seat_prompt_since = None
+                self.seat_click_count = 0
+                self.seat_last_click_at = 0.0
+            if state != STATE_LEVEL and self.last_state == STATE_LEVEL:
+                self._clear_nav_state()
+            if state != STATE_PROFILE:
+                self.profile_close_attempts = 0
+            self.last_state = state
+        if state in (STATE_LOBBY, STATE_LEVEL):
+            self.at_table = False
+        elif state in (STATE_GAME, STATE_WAITING, STATE_SEAT, STATE_BET, STATE_BACK, STATE_LEAVE):
+            self.at_table = True
+
+        # Overlays that occlude the table must be closed before we evaluate turns.
+        if state in (STATE_CHAT, STATE_EMOTE):
+            if not self.social_in_progress:
+                self._log(logging.INFO, "overlay %s detected; closing it", state)
+                self._close_overlay(width, height)
+            return
+
+        if state == STATE_PROFILE:
+            if now - self.menu_click_at > 1.0:
+                if self.profile_close_attempts % 2 == 0:
+                    self._log(logging.INFO, "player profile overlay detected; tapping outside to dismiss")
+                    self._click_rect(CLOSE_OVERLAY_POINT, "dismiss player profile (outside tap)")
+                else:
+                    self._log(logging.INFO, "player profile still open; clicking its X")
+                    self._click_rect(PROFILE_CLOSE, "close player profile (X)")
+                self.menu_click_at = now
+                self.profile_close_attempts += 1
+            return
+
+        if self.exiting:
+            self._handle_exit_state(state, items, width, height, now)
+            return
+
+        # Detect a new deal even if the short inter-hand waiting screen was
+        # missed.  Our own hole cards only change when a new hand is dealt.
+        hole_key = self._hole_key(hole) if hole is not None else None
+        current_key = self._hole_key(self.current_hole) if self.current_hole is not None else None
+        new_hand_signal = bool(
+            self.hand_counted
+            and state == STATE_GAME
+            and hole_key is not None
+            and current_key is not None
+            and hole_key != current_key
+        )
+        if new_hand_signal:
+            if self.new_hand_candidate_key == hole_key:
+                self.new_hand_frames += 1
+            else:
+                self.new_hand_candidate_key = hole_key
+                self.new_hand_frames = 1
+            if self.new_hand_frames < 2:
+                self._log(
+                    logging.INFO,
+                    "hole cards changed to %s %s; confirming new hand",
+                    hole[0],
+                    hole[1],
+                )
+                return
+            self._log(
+                logging.INFO,
+                "new hand detected from hole card change: %s %s (was %s %s)",
+                hole[0],
+                hole[1],
+                self.current_hole[0],
+                self.current_hole[1],
+            )
+            self.new_hand_candidate_key = None
+            self.new_hand_frames = 0
+            if self.hand_count >= self.goal_hands:
+                self._begin_exit(state, items, width, height, now)
+                return
+            self._reset_hand_state()
+            self._start_hand(hole, [], now)
+            self.hand_positions = read_table_positions(
+                frame, self._position_items(frame, items, width, height), width, height
+            )
+        else:
+            self.new_hand_candidate_key = None
+            self.new_hand_frames = 0
+
+        # Update the current hand's cards.
+        if self.hand_counted and state in (STATE_GAME, STATE_BET, STATE_CONFIRM):
+            if hole is not None:
+                self.current_hole = hole
+            if len(board) in (0, 3, 4, 5) and now >= self.board_ignore_until:
+                prev_len = len(self.current_board or [])
+                if len(board) >= prev_len:
+                    self.current_board = list(board)
+
+        # End-of-hand / between-hands bookkeeping.
+        if state in RESET_STATES:
+            if self.hand_counted:
+                self._log(logging.INFO, "hand %d ended (state=%s)", self.hand_count, state)
+            self._reset_hand_state()
+
+        # Count a newly dealt hand.
+        if state == STATE_GAME and hole is not None:
+            if self.hand_count >= self.goal_hands and not self.hand_counted:
+                # final hand has already ended and another deal arrived
+                self._begin_exit(state, items, width, height, now)
+                return
+            if not self.hand_counted:
+                self._start_hand(hole, board, now)
+                self.hand_positions = read_table_positions(
+                    frame, self._position_items(frame, items, width, height), width, height
+                )
+        if state == STATE_GAME and not self.hand_counted and hole is None:
+            # we may be at the tail of a hand after folding; do not count
+            pass
+        if (
+            state == STATE_GAME
+            and self.hand_counted
+            and self.hand_positions is not None
+            and self.hand_positions.dealer_seat is None
+        ):
+            # Keep trying to learn the dealer/positions until the labels are
+            # available; cached thereafter.
+            self.hand_positions = read_table_positions(
+                frame,
+                self._position_items(frame, items, width, height),
+                width,
+                height,
+                previous=self.hand_positions,
+            )
+
+        # Final hand completion / deadline.
+        if self.hand_count >= self.goal_hands:
+            if state in END_STATES:
+                self._begin_exit(state, items, width, height, now)
+                return
+            if self.final_hand_deadline is not None and now > self.final_hand_deadline:
+                self._log(logging.WARNING, "final hand timed out; attempting to leave table")
+                self._begin_exit(state, items, width, height, now)
+                return
+
+        if state == STATE_LOBBY:
+            self._handle_lobby(items, width, height, now)
+            return
+        if state == STATE_LEVEL:
+            self._handle_level(items, width, height, now)
+            return
+        if state == STATE_SEAT:
+            self._handle_seat(items, frame, width, height, now)
+            return
+        if state == STATE_BACK:
+            self._handle_back(items, width, height, now)
+            return
+        if state == STATE_LEAVE:
+            self._handle_leave(items, width, height, now)
+            return
+        if state == STATE_CONFIRM:
+            self._handle_confirm(items, width, height, now)
+            return
+        if state == STATE_BET:
+            self._handle_bet_panel(items, frame, width, height, now)
+            return
+        if state == STATE_GAME:
+            self._handle_in_game(items, frame, hole, board, width, height, now)
+            return
+        if state == STATE_WAITING:
+            # waiting for the next hand: nothing to click, social/idle not allowed
+            if self.ui_goal == "switching" and now - self.ui_switched_at > 0.5:
+                self._log(logging.INFO, "table switch completed")
+                self.ui_goal = None
+            return
+        if state == STATE_UNKNOWN:
+            close = None
+            for it in items:
+                txt = it.text.strip()
+                if txt in ("×", "x", "X", "✕", "✖") and it.cx > 0.80 * width and it.cy < 0.35 * height:
+                    close = it
+                    break
+            if close is not None and now - self.menu_click_at > 1.5:
+                self._log(logging.INFO, "unknown screen; clicking its top-right close button")
+                self._click_item(close, width, height, "unknown close X")
+                self.menu_click_at = now
+                self._save_debug(frame, "unknown_close")
+                return
+            if now - self._last_unknown_log > 3.0:
+                self._last_unknown_log = now
+                self._log(
+                    logging.WARNING,
+                    "unknown screen; OCR=%s",
+                    joined_text(items)[:300],
+                )
+                self._save_debug(frame, "unknown")
+            return
+
+    # ---------------------------------------------------------------- in-game
+    def _handle_in_game(self, items, frame, hole, board, width, height, now):
+        bar = parse_action_bar(items, width, height)
+        active = action_bar_is_active(frame)
+        if bar is not None and active:
+            self.active_no_bar_since = None
+            self._handle_my_turn(bar, items, frame, width, height, now)
+            return
+        if active and bar is None:
+            # It is our turn (the buttons are red/green/orange) but OCR did
+            # not give us usable labels.  Wait briefly, then click the red
+            # fold button by colour so we never incur a timeout.
+            if self.active_no_bar_since is None:
+                self.active_no_bar_since = now
+                self._log(logging.WARNING, "our turn detected by colour but action labels unreadable")
+                return
+            if now - self.active_no_bar_since < 1.5:
+                return
+            # Colour alone can be a showdown/all-in animation.  Without
+            # readable action labels we cannot know which options are offered,
+            # so do not click blindly.
+            self._log(logging.WARNING, "colour suggests our turn but action labels are unreadable; waiting")
+            return
+        self.active_no_bar_since = None
+        # Not our turn.  A purple/blue action bar may still show the current
+        # actor's choices; only the coloured bar (and the glow on our avatar)
+        # means it is our decision.
+        self.acted_signature = None
+        self.acted_retries = 0
+        self.current_turn_sig = None
+        self.turn_deadline = None
+        self.bar_visible = False
+        self.turn_clicks = 0
+        # Clear a pending raise if the bet panel never appeared.
+        if self.pending_raise is not None and now - self.pending_raise.since > 2.0:
+            self._log(logging.INFO, "raise flow finished; clearing pending raise")
+            self.pending_raise = None
+            self._clear_panel_flags()
+            self._reset_bet_flow()
+        else:
+            self._clear_panel_flags()
+        # Opportunities to act like a human while opponents are acting.
+        if self.social_enabled and self.social.ready(now) and self.acted_this_hand and now >= self.next_social_retry_at:
+            kind = self.social.take_pending()
+            if kind is not None:
+                self._do_social(kind, frame, width, height)
+                return
+        if self.entropy_enabled and now >= self.next_idle_at:
+            self._idle_click(width, height, now)
+
+    def _clear_panel_flags(self):
+        self.panel_acted_at = 0.0
+        self.panel_preset_clicked = False
+        self.panel_confirm_clicked = False
+        self.panel_click_index = 0
+
+    def _position_items(self, frame, items, width, height):
+        """Combine normal OCR with an upscaled pass for small seat text.
+
+        The top seats' stack labels and blinds are small and Vision sometimes
+        misses them at the raw 1324x688 resolution.  This supplemental pass is
+        only used for position/stack parsing.
+        """
+        if self._pos_items_frame is frame and self._pos_items_cache is not None:
+            return self._pos_items_cache
+        merged = list(items)
+        try:
+            up = cv2.resize(frame, (width * 2, height * 2), interpolation=cv2.INTER_CUBIC)
+            tmp = os.path.join(tempfile.gettempdir(), "sohoo_ocr_pos.png")
+            if cv2.imwrite(tmp, up):
+                hi = self.ocr.recognize(tmp, width * 2, height * 2)
+                cutoff = 0.84 * height
+                for it in hi:
+                    x0, y0 = it.x0 / 2.0, it.y0 / 2.0
+                    x1, y1 = it.x1 / 2.0, it.y1 / 2.0
+                    if y0 > cutoff:
+                        continue
+                    merged.append(TextItem(it.text, it.confidence, x0, y0, x1, y1))
+        except Exception:
+            LOG.exception("high-resolution position OCR failed")
+        self._pos_items_frame = frame
+        self._pos_items_cache = merged
+        return merged
+
+    @staticmethod
+    def _hole_key(hole):
+        return tuple(sorted(c.key() for c in hole))
+
+    @staticmethod
+    def _bar_sig(bar: ActionBar):
+        amt = None if bar.call_amount is None else round(float(bar.call_amount), 2)
+        return (bar.call_kind, amt, bar.raise_is_allin, bar.raise_btn is not None, bar.fold is not None)
+
+    def _handle_my_turn(self, bar: ActionBar, items, frame, width, height, now):
+        sig = self._bar_sig(bar)
+        if not self.bar_visible:
+            self.bar_visible = True
+            self.current_turn_sig = sig
+            self.turn_deadline = now + 5.5
+            self.turn_clicks = 0
+        elif sig != self.current_turn_sig:
+            if now - self.acted_at > 1.2 and self.turn_clicks > 0:
+                # A new street/decision appeared without an observed gap.
+                self.current_turn_sig = sig
+                self.turn_deadline = now + 6.0
+                self.turn_clicks = 0
+            else:
+                self.current_turn_sig = sig
+        if self.acted_at and now - self.acted_at < 1.2:
+            return
+        if self.turn_clicks >= 3:
+            self._log(logging.WARNING, "same turn still visible after 3 clicks; using safe fallback")
+            self._fallback_action(bar, width, height, "retry-exhausted")
+            return
+        if self.turn_deadline is not None and now > self.turn_deadline:
+            self._fallback_action(bar, width, height, "turn-deadline")
+            return
+        if bar.call is None and bar.raise_btn is None:
+            # Only fold is offered by the game (e.g. facing an all-in with no
+            # check/call option).  Respect the offered options instead of
+            # waiting for a button that does not exist.
+            self._log(logging.INFO, "only fold is available; folding")
+            if bar.fold is not None:
+                self._click_item(bar.fold, width, height, "fold (only option)")
+                self.last_action_desc = "fold (only option)"
+            self.pending_raise = None
+            self._reset_bet_flow()
+            self.acted_at = now
+            self.turn_clicks += 1
+            self.acted_this_hand = True
+            return
+
+        # Parse the context for this decision.  Positions are cached for the
+        # whole hand because the SB/BB labels are replaced by action labels
+        # once players start to act.
+        positions = read_table_positions(
+            frame,
+            self._position_items(frame, items, width, height),
+            width,
+            height,
+            previous=self.hand_positions,
+        )
+        self.hand_positions = positions
+        opp = positions.live_opponents
+        hero = self.current_hole or self.cards.read_hole(frame)
+        board_cards = self.current_board
+        if board_cards is None:
+            board_cards = self.cards.read_board(frame)
+        if hero is None:
+            self._log(logging.WARNING, "my turn but hole cards unavailable; waiting for next frame")
+            if self.turn_deadline is not None and now > self.turn_deadline:
+                self._fallback_action(bar, width, height, "no-cards")
+            return
+        if board_cards is None or len(board_cards) not in (0, 3, 4, 5):
+            board_cards = []
+        call_amount = self._call_amount(bar, positions)
+        if bar.call_kind == "call" and call_amount is None:
+            self._log(logging.WARNING, "call amount missing from action bar %s", bar.bottom_text)
+            if self.turn_deadline is not None and now > self.turn_deadline:
+                self._fallback_action(bar, width, height, "no-call-amount")
+            return
+        pot = parse_pot(items, len(board_cards), width, height)
+        after_ratio = positions.late_ratio_preflop if len(board_cards) == 0 else positions.late_ratio_postflop
+        if after_ratio is None:
+            after_ratio = positions.late_ratio
+        live_players = positions.live_players
+        my_stack = positions.seats.get("BL").stack if positions.seats.get("BL") else None
+
+        # Validate duplicates (recognition safety).
+        cards_all = list(hero) + list(board_cards)
+        keys = [c.key() for c in cards_all]
+        if len(set(keys)) != len(keys):
+            self._log(logging.WARNING, "duplicate card detected in recognition: %s", [str(c) for c in cards_all])
+            if self.turn_deadline is not None and now > self.turn_deadline:
+                self._fallback_action(bar, width, height, "duplicate-cards")
+            return
+
+        self._log(
+            logging.INFO,
+            "POS h=%d: D=%s(icon=%s/%.2f) SB=%s BB=%s my=%s notes=%s",
+            self.hand_count,
+            positions.dealer_seat,
+            positions.dealer_icon_seat,
+            positions.dealer_icon[2] if positions.dealer_icon else -1.0,
+            positions.sb_seat,
+            positions.bb_seat,
+            positions.my_position,
+            positions.notes,
+        )
+        self._log(
+            logging.INFO,
+            "TURN h=%d: hero=%s board=%s pos=%s seat_summary=[%s] live_opp=%d pot=%s call=%s kind=%s raise=%s pots=%s",
+            self.hand_count,
+            " ".join(str(c) for c in hero),
+            " ".join(str(c) for c in board_cards) or "-",
+            positions.my_position,
+            positions.summary(),
+            opp,
+            f"{pot:,.0f}" if pot is not None else "?",
+            f"{call_amount:,.0f}" if call_amount is not None else "?",
+            bar.call_kind,
+            bar.raise_btn.text if bar.raise_btn else None,
+            bar.bottom_text,
+        )
+        self._save_debug(frame, f"turn_h{self.hand_count}")
+        try:
+            decision = self.advisor.decide(
+                hero,
+                board_cards,
+                max(1, opp),
+                call_amount,
+                pot=pot,
+                can_raise=bar.raise_btn is not None,
+                raise_is_allin=bar.raise_is_allin,
+                after_ratio=after_ratio,
+                position=positions.my_position,
+                effective_stack=positions.effective_stack,
+                my_stack=my_stack,
+                live_players=live_players,
+            )
+        except Exception:
+            LOG.exception("advisor failed; folding/checking for safety")
+            decision = Decision(
+                "check_call" if bar.call_kind == "check" else "fold",
+                None,
+                0.0,
+                0.0,
+                None,
+                "advisor error fallback",
+                max(1, opp),
+            )
+        # The strategy speaks in fold / check-or-call / raise terms.  Clamp it
+        # to the buttons the game actually offers.  A check intention with no
+        # check button (for example facing an all-in) becomes a fold.
+        if (
+            decision.action == "check_call"
+            and (call_amount is None or call_amount <= 0)
+            and bar.call_kind != "check"
+        ):
+            decision.action = "fold"
+            decision.preset = None
+            decision.reason += "; wanted check but not offered -> fold"
+        self._log(
+            logging.INFO,
+            "DECISION: %s preset=%s equity=%.3f share=%.3f pot_odds=%s reason=%s",
+            decision.action,
+            decision.preset,
+            decision.equity,
+            decision.share,
+            "?" if decision.pot_odds is None else f"{decision.pot_odds:.3f}",
+            decision.reason,
+        )
+
+        if self.dry_run:
+            self._log(logging.INFO, "DRY-RUN would execute %s", decision.action)
+            self.acted_signature = sig
+            self.acted_at = now
+            self.acted_retries += 1
+            self.turn_clicks += 1
+            self.acted_this_hand = True
+            return
+
+        if decision.action == "fold":
+            target = bar.fold or bar.call
+            if target is None:
+                self._log(logging.ERROR, "fold requested but no fold/call button visible")
+                return
+            self._click_item(target, width, height, "fold")
+            self.last_action_desc = "fold"
+            self.pending_raise = None
+            self._reset_bet_flow()
+        elif decision.action == "check_call":
+            target = bar.call
+            if target is None:
+                self._log(logging.ERROR, "call/check requested but button not visible")
+                return
+            self._click_item(target, width, height, "check/call")
+            self.last_action_desc = "check/call"
+            if bar.call_kind == "call_allin" or (
+                my_stack is not None and call_amount is not None and call_amount >= my_stack - 1
+            ):
+                self.hero_allin = True
+            self.pending_raise = None
+            self._reset_bet_flow()
+        else:  # raise
+            target = bar.raise_btn
+            if target is None:
+                self._log(logging.WARNING, "raise requested but no raise button; calling instead")
+                target = bar.call
+                if target is None:
+                    return
+                self._click_item(target, width, height, "call (no raise button)")
+                self.last_action_desc = "check/call"
+            else:
+                self.last_raise_context = {
+                    "pot": pot,
+                    "call": float(call_amount or 0.0),
+                    "my_stack": my_stack,
+                    "desired": decision.preset,
+                }
+                self._click_item(target, width, height, "raise")
+                preset = "ALL IN" if bar.raise_is_allin else decision.preset
+                self.pending_raise = PendingRaise(preset=preset, since=now)
+                self._reset_bet_flow()
+                self.bet_phase = 0
+                self.last_action_desc = f"raise->{preset}"
+        self.acted_signature = sig
+        self.acted_at = now
+        self.acted_retries += 1
+        self.turn_clicks += 1
+        self.acted_this_hand = True
+        self._clear_panel_flags()
+
+    def _call_amount(self, bar: ActionBar, positions: TablePositions) -> Optional[float]:
+        if bar.call_kind == "check":
+            return 0.0
+        if bar.call_kind == "call":
+            return bar.call_amount
+        if bar.call_kind == "call_allin":
+            st = positions.seats.get("BL")
+            return st.stack if st and st.stack is not None else bar.call_amount
+        return bar.call_amount
+
+    def _fallback_action(self, bar: ActionBar, width, height, reason: str):
+        # Checking is free; preferring a check avoids burning chips when the
+        # game logic is uncertain.
+        self._log(logging.WARNING, "fallback action (%s)", reason)
+        if bar.call_kind == "check" and bar.call is not None:
+            self._click_item(bar.call, width, height, "fallback check")
+            self.last_action_desc = "fallback check"
+        elif bar.fold is not None:
+            self._click_item(bar.fold, width, height, "fallback fold")
+            self.last_action_desc = "fallback fold"
+        elif bar.call is not None:
+            self._click_item(bar.call, width, height, "fallback call")
+            self.last_action_desc = "fallback call"
+        self.acted_signature = self._bar_sig(bar)
+        self.acted_at = time.monotonic()
+        self.acted_retries += 1
+        self.turn_clicks += 1
+        self.acted_this_hand = True
+
+    # -------------------------------------------------------------- bet panel
+    def _handle_bet_panel(self, items, frame, width, height, now):
+        panel = parse_bet_panel(items, width, height, frame)
+        self.panel_seen = True
+        bar = parse_action_bar(items, width, height)
+        # Safety: never let the 10s timer expire while the sizing panel is open.
+        if self.turn_deadline is not None and now > self.turn_deadline - 0.4:
+            self._fallback_from_panel(bar, items, width, height, now, "panel deadline")
+            return
+
+        if self.bet_phase == 0:
+            if panel.confirm is None:
+                if self.pending_raise and now - self.pending_raise.since > 5.0:
+                    self._fallback_from_panel(bar, items, width, height, now, "panel confirm missing")
+                return
+            desired = self.pending_raise.preset if self.pending_raise else None
+            if desired is None:
+                self._log(logging.INFO, "bet panel opened without a desired preset; confirming default")
+                self._click_item(panel.confirm, width, height, "confirm default bet")
+                self.bet_phase = 2
+                self.bet_confirm_click_at = now
+                self.panel_acted_at = now
+                self.panel_confirm_clicked = True
+                return
+            # If the desired pot-based size fits our stack but the game still
+            # disabled it, the reason is usually a minimum-raise rule, not our
+            # remaining stack.  In that case the safe action is the default
+            # minimum raise rather than jumping to ALL IN.
+            fraction = {"1/2底池": 0.5, "全底池": 1.0, "2倍底池": 2.0}
+            ctx = self.last_raise_context or {}
+            pot_for_cap = ctx.get("pot")
+            my_stack_for_cap = ctx.get("my_stack")
+            call_for_cap = float(ctx.get("call") or 0.0)
+            desired_enabled = desired in panel.presets and panel.enabled.get(desired, True)
+            if (
+                desired in fraction
+                and pot_for_cap
+                and my_stack_for_cap is not None
+                and not desired_enabled
+            ):
+                available = max(0.0, float(my_stack_for_cap) - call_for_cap)
+                if fraction[desired] * float(pot_for_cap) <= available * 1.05:
+                    target = panel.target_amount
+                    max_amount = panel.max_amount
+                    if target and target > 0 and (max_amount is None or target <= max_amount * 1.001):
+                        self._log(
+                            logging.INFO,
+                            "desired size %s is disabled below the min-raise; using the default minimum raise (%s)",
+                            desired,
+                            f"{target:,.0f}",
+                        )
+                        self.bet_chosen = "default"
+                        self.bet_initial_target = target
+                        self.bet_max_amount = max_amount
+                        self._click_item(panel.confirm, width, height, "confirm default minimum raise")
+                        self.bet_phase = 2
+                        self.bet_confirm_click_at = now
+                        self.panel_acted_at = now
+                        self.panel_confirm_clicked = True
+                        return
+            preset_item = panel.best_preset(desired)
+            if preset_item is None:
+                self._log(logging.WARNING, "no enabled bet preset available (wanted %s); falling back", desired)
+                self._fallback_from_panel(bar, items, width, height, now, "no enabled preset")
+                return
+            chosen_label = next((k for k, v in panel.presets.items() if v is preset_item), None)
+            if chosen_label and chosen_label != desired:
+                self._log(logging.INFO, "bet preset %s unavailable/disabled; using %s", desired, chosen_label)
+            self.bet_initial_target = panel.target_amount
+            self.bet_max_amount = panel.max_amount
+            self.bet_chosen = chosen_label
+            self._click_item(preset_item, width, height, f"bet preset {chosen_label}")
+            self.bet_phase = 1
+            self.bet_preset_click_at = now
+            self.panel_preset_clicked = True
+            self.panel_acted_at = now
+            return
+
+        if self.bet_phase == 1:
+            if panel.confirm is None:
+                if now - self.bet_preset_click_at > 1.2:
+                    self._fallback_from_panel(bar, items, width, height, now, "confirm missing after preset")
+                return
+            target = panel.target_amount
+            max_amount = panel.max_amount if panel.max_amount is not None else self.bet_max_amount
+            if target is None:
+                if now - self.bet_preset_click_at < 1.0:
+                    return
+                self._log(logging.WARNING, "bet panel target amount missing after choosing %s", self.bet_chosen)
+                self._fallback_from_panel(bar, items, width, height, now, "target missing")
+                return
+            self.bet_last_target = target
+            valid = target > 0
+            if max_amount is not None and target > max_amount * 1.001:
+                valid = False
+            if self.bet_chosen == "ALL IN" and max_amount is not None and target < max_amount * 0.9:
+                # allow the UI a moment to update the header
+                if now - self.bet_preset_click_at < 0.9:
+                    return
+                valid = False
+            if not valid:
+                allin = panel.presets.get("ALL IN")
+                if (
+                    allin is not None
+                    and panel.enabled.get("ALL IN", True)
+                    and self.bet_chosen != "ALL IN"
+                ):
+                    self._log(
+                        logging.WARNING,
+                        "preset %s produced invalid target %s (max %s); retrying ALL IN",
+                        self.bet_chosen,
+                        target,
+                        max_amount,
+                    )
+                    self.bet_initial_target = panel.target_amount
+                    self.bet_max_amount = panel.max_amount or self.bet_max_amount
+                    self.bet_chosen = "ALL IN"
+                    self._click_item(allin, width, height, "bet preset ALL IN")
+                    self.bet_preset_click_at = now
+                    self.bet_phase = 1
+                    return
+                self._log(logging.WARNING, "bet preset %s produced invalid target %s", self.bet_chosen, target)
+                self._fallback_from_panel(bar, items, width, height, now, "invalid target")
+                return
+            self._click_item(panel.confirm, width, height, "confirm bet")
+            self.bet_confirm_click_at = now
+            self.bet_phase = 2
+            self.panel_acted_at = now
+            self.panel_confirm_clicked = True
+            ctx = self.last_raise_context or {}
+            my_stack_before_raise = ctx.get("my_stack")
+            if self.bet_chosen == "ALL IN" or (
+                my_stack_before_raise is not None and target >= my_stack_before_raise - 1
+            ):
+                self.hero_allin = True
+            self._log(
+                logging.INFO,
+                "bet panel confirmed: preset=%s target=%s max=%s stack=%s",
+                self.bet_chosen,
+                f"{target:,.0f}",
+                f"{max_amount:,.0f}" if max_amount is not None else "?",
+                f"{self.bet_max_amount:,.0f}" if self.bet_max_amount is not None else "?",
+            )
+            return
+
+        if self.bet_phase == 2:
+            if now - self.bet_confirm_click_at < 1.0:
+                return
+            if panel.confirm is not None and self.panel_click_index < 2:
+                self.panel_click_index += 1
+                self._log(logging.WARNING, "bet panel still open after confirm; retrying confirm")
+                self._click_item(panel.confirm, width, height, "confirm bet retry")
+                self.bet_confirm_click_at = now
+                self.panel_acted_at = now
+                return
+            self._fallback_from_panel(bar, items, width, height, now, "panel did not close")
+            return
+
+    def _fallback_from_panel(self, bar, items, width, height, now, reason: str):
+        """Leave an invalid sizing panel by taking a safe check/call or fold."""
+        if now - self.bet_fallback_at < 1.2:
+            return
+        self._log(logging.WARNING, "leaving bet panel via safe action: %s", reason)
+        if bar is not None and bar.call is not None:
+            self._click_item(bar.call, width, height, "panel fallback check/call")
+            self.last_action_desc = "panel fallback check/call"
+        elif bar is not None and bar.fold is not None:
+            self._click_item(bar.fold, width, height, "panel fallback fold")
+            self.last_action_desc = "panel fallback fold"
+        else:
+            # Last resort: confirm whatever is selected.
+            panel = parse_bet_panel(items, width, height)
+            if panel.confirm is not None:
+                self._click_item(panel.confirm, width, height, "panel last-resort confirm")
+                self.last_action_desc = "panel last-resort confirm"
+            else:
+                return
+        self.pending_raise = None
+        self._reset_bet_flow()
+        self.bet_fallback_at = now
+        self.panel_acted_at = now
+        self.acted_at = now
+        self.turn_clicks += 1
+        self.acted_this_hand = True
+
+    # ----------------------------------------------------------- overlays/chat
+    def _close_overlay(self, width, height):
+        nx, ny = self.clicker.jitter_inside_button(
+            CLOSE_OVERLAY_POINT.x0, CLOSE_OVERLAY_POINT.y0, CLOSE_OVERLAY_POINT.x1, CLOSE_OVERLAY_POINT.y1
+        )
+        self.mirror.click_norm(nx, ny)
+        self.clicker.record(nx, ny)
+
+    def _do_social(self, kind: str, frame, width: int, height: int):
+        self.social_in_progress = True
+        self._save_debug(frame, "pre_social")
+        try:
+            if kind == "chat":
+                self._click_rect(CHAT_BUTTON, "open chat")
+            else:
+                self._click_rect(SELF_AVATAR, "open emote")
+            time.sleep(0.35)
+            path = self.mirror.capture()
+            frame = cv2.imread(path)
+            if frame is None:
+                return
+            h, w = frame.shape[:2]
+            items = self.ocr.recognize(path, w, h)
+            state = classify(items, w, h)
+            self._save_debug(frame, f"social_{kind}_panel")
+            if kind == "chat" and state == STATE_CHAT:
+                item = self._pick_chat_phrase(items, w, h)
+                if item is None:
+                    self._log(logging.WARNING, "chat panel opened but no phrase button found")
+                    self._close_overlay(w, h)
+                    self.next_social_retry_at = time.monotonic() + 10.0
+                    return
+                self._click_item(item, w, h, f"chat phrase {compact(item.text)}")
+                phrase = compact(item.text)
+                time.sleep(0.18)
+                self._close_overlay(w, h)
+                self.social.mark_done("chat")
+                self._log(logging.INFO, "sent random chat phrase: %s", phrase)
+            elif kind == "emote" and state == STATE_EMOTE:
+                pick = self._pick_emote(items, w, h)
+                if pick is None:
+                    self._log(logging.WARNING, "emote panel opened but no emote found")
+                    self._close_overlay(w, h)
+                    self.next_social_retry_at = time.monotonic() + 10.0
+                    return
+                label, item = pick
+                # The emoji face is above its text label; tapping the text
+                # does not trigger the emote.
+                face_cx = item.cx / w
+                face_cy = item.cy / h - 0.080
+                face_rect = PxRect(face_cx - 0.014, face_cy - 0.032, face_cx + 0.014, face_cy + 0.032)
+                self._click_rect(face_rect, f"emote face {label}")
+                time.sleep(0.22)
+                self._save_debug(frame, f"after_emote_{label}")
+                self._close_overlay(w, h)
+                if self.debug:
+                    time.sleep(0.35)
+                    p2 = self.mirror.capture()
+                    f2 = cv2.imread(p2)
+                    if f2 is not None:
+                        self._save_debug(f2, f"emote_sent_{label}")
+                self.social.mark_done("emote")
+                self._log(logging.INFO, "sent random emote: %s", label)
+            else:
+                self._log(
+                    logging.WARNING,
+                    "social open failed (kind=%s state=%s); closing if needed",
+                    kind,
+                    state,
+                )
+                self.next_social_retry_at = time.monotonic() + 10.0
+                if state in (STATE_CHAT, STATE_EMOTE):
+                    self._close_overlay(w, h)
+        finally:
+            self.social_in_progress = False
+
+    def _pick_chat_phrase(self, items, width, height):
+        known = [compact(p) for p in SocialManager.PHRASES]
+        candidates = []
+        for it in items:
+            t = compact(it.text)
+            for p in known:
+                p2 = p.rstrip("？！?!")
+                if p2 and p2 in t:
+                    # phrase buttons live on the left side of the chat panel
+                    if it.cx < 0.34 * width and it.cy > 0.18 * height:
+                        candidates.append((it.cx, it))
+                    break
+        if candidates:
+            candidates.sort(key=lambda x: x[0])
+            # prefer leftmost column (the quick phrase list)
+            return self.rng.choice(candidates)[1]
+        fallback = [
+            it for it in items
+            if it.cx < 0.26 * width and 0.18 * height < it.cy < 0.9 * height
+            and ("！" in compact(it.text) or "？" in compact(it.text))
+            and len(compact(it.text)) <= 16
+        ]
+        if fallback:
+            return self.rng.choice(fallback)
+        return None
+
+    def _pick_emote(self, items, width, height):
+        for label in self.rng.sample(SocialManager.EMOTES, len(SocialManager.EMOTES)):
+            item = self._find_item(items, [label])
+            if item is not None:
+                return label, item
+        return None
+
+    # -------------------------------------------------------------- navigation
+    def _handle_lobby(self, items, width, height, now):
+        self.ui_goal = None
+        self._clear_nav_state()
+        item = self._find_item(items, ["選擇牌桌"], x0=0.38, x1=0.60, y0=0.65, y1=0.80, width=width, height=height)
+        if item is None:
+            if now - self._last_unknown_log > 5.0:
+                self._last_unknown_log = now
+                self._log(logging.WARNING, "lobby: no 選擇牌桌 button found; OCR=%s", joined_text(items)[:240])
+            return
+        # Give the level dialog time to appear before retrying; a short retry
+        # could land on the newly opened dialog and toggle one of its options.
+        if now - self.lobby_click_at < 5.0:
+            return
+        self._click_item(item, width, height, "lobby select table")
+        self.lobby_click_at = now
+
+    def _clear_nav_state(self):
+        self.level_click_at = 0.0
+        self.level_click_value = None
+        self.level_click_count = 0
+        self.level_last_value = None
+        self.start_click_at = 0.0
+
+    def _handle_level(self, items, width, height, now):
+        self.ui_goal = None
+        blind = parse_blind(items, width, height)
+        if blind is None:
+            if now - self._last_unknown_log > 4.0:
+                self._last_unknown_log = now
+                self._log(logging.WARNING, "level dialog: could not read blind; OCR=%s", joined_text(items)[:240])
+            return
+        small, big, raw = blind
+        if abs(big - self.level_bb) < 1e-6:
+            if now - self.start_click_at < 3.0:
+                return
+            start = self._find_item(items, ["開始遊戲"], x0=0.35, x1=0.65, y0=0.65, y1=0.85, width=width, height=height)
+            if start is None:
+                self._log(logging.WARNING, "level dialog: start button not found")
+                return
+            self._click_item(start, width, height, "start game")
+            self.start_click_at = now
+            self.level_click_at = 0.0
+            self._log(logging.INFO, "level %s selected; starting game", raw)
+            return
+        # Adjust the blind one step at a time.
+        if self.level_click_at and now - self.level_click_at < 1.8:
+            if self.level_click_value is not None and abs(big - self.level_click_value) < 1e-6:
+                return  # wait for the UI to update
+        if self.level_click_count >= MAX_LEVEL_CLICKS:
+            self._log(logging.ERROR, "unable to reach blind %s (currently %s) after %d clicks", self.level_bb, raw, self.level_click_count)
+            self.done = True
+            return
+        want_bigger = self.level_bb > big
+        rect = LEVEL_PLUS if want_bigger else LEVEL_MINUS
+        self._click_rect(rect, "blind +" if want_bigger else "blind -")
+        self.level_click_at = now
+        self.level_click_value = big
+        self.level_last_value = big
+        self.level_click_count += 1
+
+    def _handle_seat(self, items, frame, width, height, now):
+        if self.hand_count >= self.goal_hands:
+            return
+        if self.ui_goal in ("switch", "switching"):
+            return
+        text = joined_text(items)
+        if any(s in text for s in ("已滿", "已满", "牌桌已滿", "full")):
+            self._log(logging.WARNING, "table is full; switching tables")
+            self._start_switch(width, height, now)
+            return
+        if self.seat_prompt_since is None:
+            self.seat_prompt_since = now
+        if now - self.seat_last_click_at >= 2.4 and self.seat_click_count < 2:
+            self._click_rect(SEAT_BUTTON, "join seat")
+            self.seat_click_count += 1
+            self.seat_last_click_at = now
+            self._save_debug(frame, "seat_prompt")
+        # Give the game a couple of seconds to process a join; if the prompt
+        # remains, the table is full and we switch.
+        if now - self.seat_prompt_since > 8.0 or (self.seat_click_count >= 2 and now - self.seat_last_click_at > 3.0):
+            self._log(logging.WARNING, "could not join seat; switching tables")
+            self._start_switch(width, height, now)
+
+    def _start_switch(self, width, height, now):
+        if self.ui_goal in ("switch", "switching"):
+            return
+        self.switch_attempts += 1
+        if self.switch_attempts > 6:
+            self._log(logging.ERROR, "too many table switch attempts; stopping")
+            self.done = True
+            return
+        self.ui_goal = "switch"
+        self.seat_prompt_since = None
+        self.seat_click_count = 0
+        self.seat_last_click_at = 0.0
+        self._log(logging.INFO, "opening table menu to switch tables (attempt %d)", self.switch_attempts)
+        self._click_rect(BACK_BUTTON, "open menu for table switch")
+        self.nav_last_click_at = now
+
+    def _handle_back(self, items, width, height, now):
+        if now - self.menu_click_at < 1.2:
+            return
+        if self.ui_goal == "exit":
+            item = self._find_item(items, ["返回大廳"])
+            if item is not None:
+                self._click_item(item, width, height, "menu return lobby")
+                self.menu_click_at = now
+            return
+        if self.ui_goal in ("switch", "switching"):
+            item = self._find_item(items, ["切換牌桌"])
+            if item is not None:
+                self._click_item(item, width, height, "switch table")
+                self.menu_click_at = now
+                self.ui_goal = "switching"
+                self.ui_switched_at = now
+            else:
+                self._log(logging.WARNING, "table menu opened but 切換牌桌 not found")
+            return
+        # Unexpectedly open side menu: close it by tapping an inert table area.
+        self._log(logging.WARNING, "back menu visible without a goal; closing")
+        self._click_rect(CLOSE_OVERLAY_POINT, "close table menu")
+        self.menu_click_at = now
+
+    def _handle_leave(self, items, width, height, now):
+        if now - self.menu_click_at < 1.2:
+            return
+        if self.ui_goal in ("exit",):
+            item = self._find_item(items, ["返回大廳"])
+            if item is not None:
+                self._click_item(item, width, height, "confirm return lobby")
+                self.menu_click_at = now
+            return
+        if self.ui_goal in ("switch", "switching"):
+            # Switching tables normally does not ask the leave-confirmation
+            # question. If it does, accept leaving to the lobby and the normal
+            # lobby flow will pick a new table.
+            item = self._find_item(items, ["返回大廳"])
+            if item is not None:
+                self._click_item(item, width, height, "leave table to lobby for switch")
+                self.ui_goal = None
+                self.menu_click_at = now
+            return
+        # Unexpected confirmation: choose to continue playing.
+        item = self._find_item(items, ["繼續遊戲"])
+        if item is not None:
+            self._click_item(item, width, height, "continue game")
+            self.menu_click_at = now
+
+    def _handle_confirm(self, items, width, height, now):
+        if now - self.menu_click_at < 1.2:
+            return
+        item = self._find_item(items, ["確認", "確定"])
+        if item is not None:
+            self._click_item(item, width, height, "confirm dialog")
+            self.menu_click_at = now
+        else:
+            self._log(logging.WARNING, "confirm dialog without confirm button")
+
+    def _begin_exit(self, state, items, width, height, now):
+        if self.exiting:
+            return
+        self.exiting = True
+        self.exit_started_at = now
+        self.ui_goal = "exit"
+        self._log(logging.INFO, "hand target reached (%d/%d); leaving the table", self.hand_count, self.goal_hands)
+        self._handle_exit_state(state, items, width, height, now)
+
+    def _handle_exit_state(self, state, items, width, height, now):
+        if now - self.exit_started_at > EXIT_TIMEOUT:
+            self._log(logging.WARNING, "timed out while returning to lobby; stopping anyway")
+            self.done = True
+            return
+        if state == STATE_LOBBY:
+            self._log(logging.INFO, "returned to lobby; run complete")
+            self.done = True
+            return
+        if state == STATE_LEVEL:
+            # Already out of the table; just wait for the lobby.
+            self._log(logging.INFO, "exit: level dialog seen while returning to lobby")
+            return
+        if state == STATE_BACK:
+            if now - self.menu_click_at < 1.2:
+                return
+            item = self._find_item(items, ["返回大廳"])
+            if item is not None:
+                self._click_item(item, width, height, "exit: menu return lobby")
+                self.menu_click_at = now
+            return
+        if state == STATE_LEAVE:
+            if now - self.menu_click_at < 1.2:
+                return
+            item = self._find_item(items, ["返回大廳"])
+            if item is not None:
+                self._click_item(item, width, height, "exit: confirm return lobby")
+                self.menu_click_at = now
+            return
+        # In game / waiting / seat prompt / unknown: open the menu.
+        if now - self.nav_last_click_at > 1.5:
+            self._click_rect(BACK_BUTTON, "exit: open menu")
+            self.nav_last_click_at = now
+
+    # ------------------------------------------------------------------ clicks
+    def _idle_click(self, width, height, now):
+        if not self.at_table or self.hand_count == 0:
+            self.next_idle_at = now + 10.0
+            return
+        point = self.clicker.pick_idle_point(SAFE_IDLE_RECTS)
+        if point is None:
+            self.next_idle_at = now + 10.0
+            return
+        nx, ny = point
+        before = self.clicker.entropy()
+        nx, ny = min(max(nx, 0.01), 0.99), min(max(ny, 0.01), 0.99)
+        if self.dry_run:
+            self._log(logging.INFO, "DRY-RUN idle click at (%.3f, %.3f)", nx, ny)
+        else:
+            self.mirror.click_norm(nx, ny)
+        self.clicker.record(nx, ny)
+        after = self.clicker.entropy()
+        self._log(
+            logging.INFO,
+            "idle click (%.3f, %.3f) spatial entropy %.3f -> %.3f bits (clicks=%d)",
+            nx,
+            ny,
+            before,
+            after,
+            self.clicker.total,
+        )
+        self.next_idle_at = now + self.rng.uniform(10.0, 18.0)
