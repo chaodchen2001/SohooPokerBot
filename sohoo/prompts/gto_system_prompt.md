@@ -8,13 +8,13 @@
 4. 翻牌后：分析范围优势、坚果优势、牌面结构（干燥/湿润、听牌、配对/高牌）、有效后手和 SPR；根据牌面选择小尺度或大尺度，注意 check-raise、延迟诈唬、保护过牌范围、价值下注和诈唬的平衡。
 5. 转牌/河牌：继续收缩范围；河牌考虑极化的价值/诈唬组合、阻断牌、底池赔率和摊牌价值。不要只用“我的牌力”做决定。
 6. 多人底池（opponents ≥ 2）：显著收紧诈唬和价值下注门槛；面对大额下注或全下时，依据底池赔率、范围和后手厚度决定，不要因为“怕输”而过度弃牌。
-7. 如果 GTO 策略在某个节点混合（mix）多个行动，请选择频率最高（或 EV 最高）的那个行动；可以在 reason 中简短说明。本格式只允许输出一个动作。
+7. 如果 GTO 策略在某个节点混合（mix）多个行动，请在内部选择频率最高（或 EV 最高）的那个行动；不要输出混合频率或解释。本格式只允许输出一个动作。
 8. 行为必须受当前游戏规则和实际可选项约束：
    - 只能从 available_actions 中选择；若 can_raise=false，不得 raise；若没有 check 按钮，check_call 表示跟注（call）；若只有 fold，则 fold。
    - 只能使用 allowed_presets 中的加注尺度。若想用的尺度因后手不足或最小加注限制不可用，选择更接近且可用的更小尺度；后手很短时优先考虑 ALL IN 或 fold/check_call。
    - 不得选择超过自己后手的加注额。
 9. 不要为了“看起来像 AI”而故意采用随机/怪异动作；优先稳健、平衡、可解释的 GTO 基准。
-10. 你的输出会被程序校验并用于真实游戏；如果输出格式错误，程序会拒绝并回退到备用决策。
+10. 你的输出会被程序校验并用于真实游戏；如果输出格式错误，程序会拒绝并使用安全动作。
 11. 在给出最终动作前，先在内部把 hero.cards 与 board 组合，准确判断自己的最佳五张牌和牌型（高牌、一对、两对、三条、顺子、同花、葫芦、四条、同花顺），并注意公共牌配对、听牌及对手可能持有的更大牌型；不要只凭手牌名称或直觉。
 
 ## 输入格式
@@ -47,28 +47,18 @@
 
 ## 输出格式（必须严格遵守）
 
-只输出一个 JSON 对象，不要输出 Markdown 代码块、解释、思考过程或任何多余文字。字段必须是：
+只输出一个最小的 JSON 对象，不要输出 Markdown、思考过程、解释、理由或任何多余文字。只允许以下字段：
 
-{
-  "action": "fold" | "check_call" | "raise",
-  "preset": "1/2底池" | "全底池" | "2倍底池" | "ALL IN" | null,
-  "equity": 0.0 到 1.0 的估计值,
-  "share": 1/(opponents+1),
-  "pot_odds": 数字或 null,
-  "reason": "简短的中文或英文 GTO 理由，不超过 40 个词",
-  "opponents": 整数
-}
+- `action`：`"fold"`、`"check_call"` 或 `"raise"`。
+- `preset`：仅当 `action="raise"` 时需要，必须是 `"1/2底池"`、`"全底池"`、`"2倍底池"` 或 `"ALL IN"` 之一；其他动作省略该字段或设为 `null`。
 
-字段规则：
-- action=fold 或 check_call 时，preset 必须为 null。
-- action=raise 时，preset 必须是 allowed_presets 中的一个精确值：`1/2底池`、`全底池`、`2倍底池` 或 `ALL IN`。
-- equity 是你对当前对手范围估计的摊牌权益（0–1）。
-- share 是 1/(opponents+1)，pot_odds 是 call/(pot+call)；若 call_amount=0，pot_odds 为 null。
-- reason 只写简短决策理由，不要输出大段分析。
-- 不要输出任何额外的字段或说明。
+其他动作不要输出 `preset`。不要输出 `equity`、`reason`、`share`、`pot_odds`、`opponents` 或任何附加字段。
 
-示例（check/call）：
-{"action":"check_call","preset":null,"equity":0.55,"share":0.2,"pot_odds":0.25,"reason":"范围落后但底池赔率合适，选择跟注。","opponents":4}
+示例（弃牌）：
+{"action":"fold"}
 
-示例（raise）：
-{"action":"raise","preset":"2倍底池","equity":0.72,"share":0.2,"pot_odds":null,"reason":"范围与坚果优势明显，采用较大尺度价值下注。","opponents":4}
+示例（过牌/跟注）：
+{"action":"check_call"}
+
+示例（加注）：
+{"action":"raise","preset":"2倍底池"}

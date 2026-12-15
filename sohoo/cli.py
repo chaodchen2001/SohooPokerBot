@@ -43,17 +43,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=None, help="RNG seed for reproducible random choices")
     parser.add_argument("--max-minutes", type=float, default=30.0, help="global watchdog (default: 30)")
     parser.add_argument(
-        "-a",
-        "--aggression",
-        choices=["tight", "normal", "loose"],
-        default="normal",
-        help="OpenSpiel strategy tightness: tight=保守, normal=正常, loose=激进 (default: normal)",
-    )
-    parser.add_argument(
         "--decision",
-        choices=["open_spiel", "ai"],
-        default="open_spiel",
-        help="decision backend: open_spiel (default) or ai (DeepSeek/OpenAI-compatible API; requires API key env)",
+        choices=["ai"],
+        default="ai",
+        help="decision backend (AI only; OpenSpiel was removed in v0.3; flag kept for compatibility)",
     )
     parser.add_argument(
         "--ai-model",
@@ -90,19 +83,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ai-max-tokens",
         type=int,
-        default=400,
-        help="AI maximum output tokens (default: 400)",
+        default=64,
+        help="AI maximum output tokens (default: 64; minimal JSON only)",
     )
     parser.add_argument(
         "--ai-cache-seconds",
         type=float,
         default=8.0,
         help="reuse an identical AI state for this many seconds (0 disables; default: 8)",
-    )
-    parser.add_argument(
-        "--no-ai-fallback",
-        action="store_true",
-        help="do not fall back to OpenSpiel when an AI decision fails",
     )
     return parser
 
@@ -155,37 +143,35 @@ def main(argv=None) -> int:
     debug_dir = None
     if args.debug:
         debug_dir = os.path.join(os.getcwd(), "logs", "debug_" + time.strftime("%Y%m%d_%H%M%S"))
-    ai_config = None
-    if args.decision == "ai":
-        if args.ai_timeout <= 0:
-            print("error: --ai-timeout must be positive", file=sys.stderr)
-            return 2
-        if args.ai_max_tokens <= 0:
-            print("error: --ai-max-tokens must be positive", file=sys.stderr)
-            return 2
-        if args.ai_cache_seconds < 0:
-            print("error: --ai-cache-seconds must be non-negative", file=sys.stderr)
-            return 2
-        if not os.environ.get(args.ai_api_key_env, "").strip():
-            print(
-                f"error: --decision ai requires the API key in environment variable {args.ai_api_key_env}",
-                file=sys.stderr,
-            )
-            return 2
-        prompt_path = args.ai_prompt or DEFAULT_PROMPT_PATH
-        if not os.path.isfile(prompt_path):
-            print(f"error: AI system prompt file not found: {prompt_path}", file=sys.stderr)
-            return 2
-        ai_config = AIConfig(
-            api_key_env=args.ai_api_key_env,
-            base_url=args.ai_base_url,
-            model=args.ai_model,
-            prompt_path=prompt_path,
-            timeout=args.ai_timeout,
-            temperature=args.ai_temperature,
-            max_tokens=args.ai_max_tokens,
-            cache_seconds=args.ai_cache_seconds,
+    if args.ai_timeout <= 0:
+        print("error: --ai-timeout must be positive", file=sys.stderr)
+        return 2
+    if args.ai_max_tokens <= 0:
+        print("error: --ai-max-tokens must be positive", file=sys.stderr)
+        return 2
+    if args.ai_cache_seconds < 0:
+        print("error: --ai-cache-seconds must be non-negative", file=sys.stderr)
+        return 2
+    if not os.environ.get(args.ai_api_key_env, "").strip():
+        print(
+            f"error: AI decision requires the API key in environment variable {args.ai_api_key_env}",
+            file=sys.stderr,
         )
+        return 2
+    prompt_path = args.ai_prompt or DEFAULT_PROMPT_PATH
+    if not os.path.isfile(prompt_path):
+        print(f"error: AI system prompt file not found: {prompt_path}", file=sys.stderr)
+        return 2
+    ai_config = AIConfig(
+        api_key_env=args.ai_api_key_env,
+        base_url=args.ai_base_url,
+        model=args.ai_model,
+        prompt_path=prompt_path,
+        timeout=args.ai_timeout,
+        temperature=args.ai_temperature,
+        max_tokens=args.ai_max_tokens,
+        cache_seconds=args.ai_cache_seconds,
+    )
     bot = Bot(
         level_bb=level_bb,
         hands=args.hands,
@@ -196,10 +182,7 @@ def main(argv=None) -> int:
         entropy=not args.no_entropy,
         seed=args.seed,
         max_minutes=args.max_minutes,
-        aggression=args.aggression,
-        decision_system=args.decision,
         ai_config=ai_config,
-        ai_fallback=not args.no_ai_fallback,
     )
     ok = False
     try:

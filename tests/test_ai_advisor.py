@@ -13,7 +13,7 @@ from sohoo.ai_advisor import (
     DEFAULT_API_KEY_ENV,
     DEFAULT_MODEL,
 )
-from sohoo.decision import Decision, PRESETS
+from sohoo.decision import PRESETS
 
 
 class _Card:
@@ -27,45 +27,16 @@ class _Card:
         return self._acpc
 
 
-class _Fallback:
-    def __init__(self):
-        self.calls = 0
-
-    def describe(self) -> str:
-        return "test-fallback"
-
-    def decide(self, hero, board, opponents, call_amount, **kwargs):
-        self.calls += 1
-        return Decision(
-            "fold",
-            None,
-            0.0,
-            1.0 / (opponents + 1),
-            None,
-            "fallback decision",
-            opponents,
-        )
-
-
 class AIAdvisorTests(unittest.TestCase):
     api_key_env = "SOHOO_TEST_API_KEY"
 
     def setUp(self):
         self.old_key = os.environ.get(self.api_key_env)
         os.environ[self.api_key_env] = "test-key"
-        self.fallback = _Fallback()
         self.request_count = 0
         self.last_request = None
         self.response_content = json.dumps(
-            {
-                "action": "raise",
-                "preset": "1/2底池",
-                "equity": 0.65,
-                "share": 0.25,
-                "pot_odds": 0.3,
-                "reason": "GTO value raise",
-                "opponents": 3,
-            }
+            {"action": "raise", "preset": "1/2底池"}
         )
         self.http_status = 200
 
@@ -112,10 +83,10 @@ class AIAdvisorTests(unittest.TestCase):
             model="test-model",
             timeout=2.0,
             temperature=0.0,
-            max_tokens=200,
+            max_tokens=64,
             cache_seconds=30.0,
         )
-        self.engine = AIDecisionAdvisor(self.config, fallback=self.fallback)
+        self.engine = AIDecisionAdvisor(self.config)
 
     def tearDown(self):
         self.server.shutdown()
@@ -159,22 +130,20 @@ class AIAdvisorTests(unittest.TestCase):
         decision = self._call()
         self.assertEqual(decision.action, "raise")
         self.assertEqual(decision.preset, "1/2底池")
-        self.assertAlmostEqual(decision.equity, 0.65)
-        self.assertAlmostEqual(decision.share, 1.0 / 4.0)
-        self.assertAlmostEqual(decision.pot_odds, 20000.0 / 70000.0)
-        self.assertEqual(decision.reason, "GTO value raise")
-        self.assertEqual(decision.opponents, 3)
+        self.assertEqual(decision.reason, "")
         self.assertEqual(self.request_count, 1)
         self.assertEqual(self.last_request["path"], "/chat/completions")
         self.assertEqual(self.last_request["authorization"], "Bearer test-key")
         self.assertEqual(self.last_request["body"]["model"], "test-model")
+        self.assertEqual(self.last_request["body"]["max_tokens"], 64)
         messages = self.last_request["body"]["messages"]
         self.assertEqual(messages[0]["role"], "system")
         self.assertIn("GTO", messages[0]["content"])
+        self.assertIn('"action"', messages[0]["content"])
+        self.assertNotIn('"equity"', messages[0]["content"])
         self.assertEqual(messages[1]["role"], "user")
         self.assertIn('"hero"', messages[1]["content"])
         self.assertIn('"players"', messages[1]["content"])
-        self.assertEqual(self.fallback.calls, 0)
 
         # The automation layer may mutate a Decision (option clamping).  A
         # cached object must not leak that mutation into the next retry.
@@ -189,31 +158,52 @@ class AIAdvisorTests(unittest.TestCase):
         self.assertEqual(decision.action, "raise")
         self.assertEqual(decision.preset, "1/2底池")
 
-    def test_invalid_response_uses_fallback(self):
-        self.response_content = "not a json object"
+    def test_extra_fields_are_ignored(self):
+        self.response_content = json.dumps(
+            {
+                "action": "raise",
+                "preset": "全底池",
+                "reason": "a long explanation that is deliberately ignored",
+                "equity": 0.9,
+            }
+        )
         decision = self._call()
-        self.assertEqual(decision.action, "fold")
-        self.assertEqual(self.fallback.calls, 1)
+        self.assertEqual(decision.action, "raise")
+        self.assertEqual(decision.preset, "全底池")
+        self.assertEqual(decision.reason, "")
 
-    def test_http_error_uses_fallback(self):
+    def test_invalid_response_raises(self):
+        self.response_content = "not a json object"
+        with self.assertRaises(AIDecisionError):
+            self._call()
+
+    def test_http_error_raises(self):
         self.http_status = 500
-        decision = self._call()
-        self.assertEqual(decision.action, "fold")
-        self.assertEqual(self.fallback.calls, 1)
+        with self.assertRaises(AIDecisionError):
+            self._call()
 
     def test_raise_is_rejected_when_can_raise_false(self):
-        decision = self._call(can_raise=False)
-        self.assertEqual(decision.action, "fold")
-        self.assertEqual(self.fallback.calls, 1)
+        with self.assertRaises(AIDecisionError):
+            self._call(can_raise=False)
+
+    def test_minimal_fold_and_check_call(self):
+        self.engine.config.cache_seconds = 0.0
+        self.response_content = json.dumps({"action": "fold"})
+        self.assertEqual(self._call().action, "fold")
+        self.response_content = json.dumps({"action": "check_call"})
+        decision = self._call()
+        self.assertEqual(decision.action, "check_call")
+        self.assertIsNone(decision.preset)
 
     def test_missing_key_raises(self):
         config = AIConfig(api_key_env="SOHOO_DOES_NOT_EXIST_ENV")
         with self.assertRaises(AIDecisionError):
             AIDecisionAdvisor(config)
 
-    def test_default_api_key_env_is_user_specified(self):
+    def test_default_api_key_env_and_model_and_max_tokens(self):
         self.assertEqual(DEFAULT_API_KEY_ENV, "MY_DS_APIKEY")
         self.assertEqual(DEFAULT_MODEL, "deepseek-chat")
+        self.assertEqual(AIConfig().max_tokens, 64)
 
 
 if __name__ == "__main__":

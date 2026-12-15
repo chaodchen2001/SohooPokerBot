@@ -4,25 +4,25 @@ import os
 import unittest
 from unittest.mock import patch
 
-from sohoo.ai_advisor import AIConfig
-from sohoo.decision import Decision, PRESETS
-from sohoo.engines import build_decision_engine
-from sohoo.positions import SEAT_ORDER, SeatState, TablePositions
+from sohoo.decision import PRESETS
 from sohoo.ocr import TextItem
+from sohoo.positions import SEAT_ORDER, SeatState, TablePositions
 from sohoo.screen import ActionBar
 
 
 class IntegrationTests(unittest.TestCase):
-    def test_cli_parser_defaults_to_open_spiel(self):
+    def test_cli_defaults_to_ai_only(self):
         from sohoo.cli import build_parser
 
         args = build_parser().parse_args(["-l", "20k", "-h", "2"])
-        self.assertEqual(args.decision, "open_spiel")
+        self.assertEqual(args.decision, "ai")
         self.assertEqual(args.ai_api_key_env, "MY_DS_APIKEY")
         self.assertEqual(args.ai_model, "deepseek-chat")
-        self.assertFalse(args.no_ai_fallback)
+        self.assertEqual(args.ai_max_tokens, 64)
+        self.assertFalse(hasattr(args, "no_ai_fallback"))
+        self.assertFalse(hasattr(args, "aggression"))
 
-    def test_cli_parser_ai_flags(self):
+    def test_cli_ai_flags(self):
         from sohoo.cli import build_parser
 
         args = build_parser().parse_args(
@@ -39,16 +39,20 @@ class IntegrationTests(unittest.TestCase):
                 "deepseek-reasoner",
                 "--ai-timeout",
                 "6",
-                "--no-ai-fallback",
             ]
         )
         self.assertEqual(args.decision, "ai")
         self.assertEqual(args.ai_api_key_env, "TEST_DS_KEY")
         self.assertEqual(args.ai_model, "deepseek-reasoner")
         self.assertEqual(args.ai_timeout, 6.0)
-        self.assertTrue(args.no_ai_fallback)
 
-    def test_cli_ai_requires_api_key_before_touching_device(self):
+    def test_cli_rejects_removed_open_spiel_backend(self):
+        from sohoo.cli import build_parser
+
+        with self.assertRaises(SystemExit):
+            build_parser().parse_args(["-l", "20k", "-h", "2", "--decision", "open_spiel"])
+
+    def test_cli_requires_api_key_before_touching_device(self):
         from sohoo.cli import main
 
         env = dict(os.environ)
@@ -56,27 +60,44 @@ class IntegrationTests(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             with patch("sohoo.cli.setup_logging", return_value="/tmp/sohoo-test.log"):
                 with patch("sohoo.cli.Bot") as bot_cls:
-                    rc = main(["-l", "20k", "-h", "1", "--decision", "ai"])
+                    rc = main(["-l", "20k", "-h", "1"])
                     self.assertEqual(rc, 2)
                     bot_cls.assert_not_called()
 
-    def test_factory_open_spiel(self):
-        engine = build_decision_engine("open_spiel", 20000)
-        self.assertIn("open_spiel", engine.describe())
+    def test_decision_is_minimal(self):
+        from sohoo.decision import Decision
 
-    def test_factory_ai_with_fallback(self):
-        old = os.environ.get("SOHOO_FACTORY_KEY")
-        os.environ["SOHOO_FACTORY_KEY"] = "test-key"
-        try:
-            config = AIConfig(api_key_env="SOHOO_FACTORY_KEY", base_url="http://127.0.0.1:1")
-            engine = build_decision_engine("ai", 20000, ai_config=config, ai_fallback=True)
-            self.assertIn("ai(", engine.describe())
-            self.assertIn("fallback=open_spiel", engine.describe())
-        finally:
-            if old is None:
-                os.environ.pop("SOHOO_FACTORY_KEY", None)
-            else:
-                os.environ["SOHOO_FACTORY_KEY"] = old
+        decision = Decision("fold")
+        self.assertEqual(decision.action, "fold")
+        self.assertIsNone(decision.preset)
+        self.assertEqual(decision.reason, "")
+
+    def test_seat_prompt_is_not_misclassified_as_level_dialog(self):
+        from sohoo.ocr import TextItem
+        from sohoo.screen import STATE_LEVEL, STATE_SEAT, classify
+
+        seat_items = [
+            TextItem("常規桌", 0.99, 500, 150, 800, 180),
+            TextItem("盲注 10K/20K", 0.99, 500, 190, 800, 220),
+            TextItem("請等待下一局開始", 0.99, 500, 230, 800, 260),
+            TextItem("點擊座位按鈕立即加入遊戲。", 0.99, 400, 600, 1000, 640),
+        ]
+        self.assertEqual(classify(seat_items, 1324, 688), STATE_SEAT)
+        level_items = [
+            TextItem("盲注 10K/20K", 0.99, 300, 100, 600, 130),
+            TextItem("最小/最大 買入", 0.99, 700, 100, 900, 130),
+            TextItem("開始遊戲", 0.99, 500, 400, 700, 440),
+        ]
+        self.assertEqual(classify(level_items, 1324, 688), STATE_LEVEL)
+        lobby_items = [
+            TextItem("盲注 500K/1M", 0.99, 300, 300, 500, 330),
+            TextItem("立即買入", 0.99, 900, 450, 1100, 490),
+            TextItem("立即開始", 0.99, 300, 450, 500, 490),
+            TextItem("選擇牌桌", 0.99, 500, 450, 700, 490),
+        ]
+        from sohoo.screen import STATE_LOBBY
+
+        self.assertEqual(classify(lobby_items, 1324, 688), STATE_LOBBY)
 
     def test_decision_table_contains_all_players_and_actions(self):
         from sohoo.bot import Bot
@@ -123,28 +144,6 @@ class IntegrationTests(unittest.TestCase):
             next(p for p in table["players"] if p["is_hero"])["stack"], 2000000.0
         )
         self.assertTrue(next(p for p in table["players"] if p["seat"] == "L")["folded"])
-
-    def test_open_spiel_accepts_table_context(self):
-        from sohoo.advisor import OpenSpielAdvisor
-        from sohoo.cards import Card
-
-        advisor = OpenSpielAdvisor(20000, samples=30, sample_budget=0.2)
-        decision = advisor.decide(
-            [Card("A", "s"), Card("K", "s")],
-            [],
-            1,
-            0.0,
-            pot=60000.0,
-            can_raise=True,
-            after_ratio=0.5,
-            position="CO",
-            effective_stack=2000000.0,
-            my_stack=2000000.0,
-            live_players=2,
-            table={"hand_number": 1, "players": []},
-        )
-        self.assertIsInstance(decision, Decision)
-        self.assertIn(decision.action, ("fold", "check_call", "raise"))
 
 
 if __name__ == "__main__":

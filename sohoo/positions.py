@@ -62,6 +62,7 @@ DEALER_SEARCH_ZONES = {
 }
 
 ACTION_KEYWORDS = ("小盲", "大盲", "跟注", "過牌", "下注", "加注", "棄牌", "ALLIN", "ALL IN")
+ACTION_LABELS = ("跟注", "過牌", "下注", "加注", "棄牌", "ALLIN", "ALL IN")
 
 
 @dataclass
@@ -123,6 +124,38 @@ def _zone_seat(item: TextItem, width: int, height: int) -> Optional[str]:
         if _in_zone(item, LABEL_ZONES[seat], width, height):
             return seat
     return None
+
+
+def read_seat_snapshot(
+    items: Sequence[TextItem], width: int, height: int
+) -> Tuple[Dict[str, str], Dict[str, float]]:
+    """Read the latest action label and stack visible at each seat.
+
+    This is intentionally lighter than ``read_table_positions``: it performs no
+    dealer-icon template matching and no high-resolution OCR, so the automation
+    loop can call it on every frame for the hand-history recorder.  Position
+    labels such as 小盲/大盲 are not actions and are ignored.
+    """
+    labels: Dict[str, str] = {}
+    stacks: Dict[str, float] = {}
+    for it in items:
+        if it.cy > 0.84 * height:
+            continue
+        t = compact(it.text)
+        if not t:
+            continue
+        for seat, zone in STACK_ZONES.items():
+            if _in_zone(it, zone, width, height):
+                v = amount_only(it.text)
+                if v is not None and (seat not in stacks or v > stacks[seat]):
+                    stacks[seat] = float(v)
+                break
+        seat = _zone_seat(it, width, height)
+        if seat is None:
+            continue
+        if any(k in t for k in ACTION_LABELS):
+            labels[seat] = t
+    return labels, stacks
 
 
 def _seat_for_point(nx: float, ny: float) -> Optional[str]:

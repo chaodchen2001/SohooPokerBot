@@ -14,9 +14,18 @@ import time
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+import cv2
+import numpy as np
 import Quartz
+from AppKit import (
+    NSApplicationActivateAllWindows,
+    NSApplicationActivateIgnoringOtherApps,
+    NSRunningApplication,
+    NSWorkspace,
+)
 
 WINDOW_OWNER = "iPhone鏡像輸出"
+MIRROR_BUNDLE_ID = "com.apple.ScreenContinuity"
 
 
 @dataclass
@@ -73,12 +82,44 @@ class Mirror:
         return self._window or self.refresh_window()
 
     # ----------------------------------------------------------------- capture
-    def capture(self) -> str:
-        """Capture the mirrored window and return a PNG path."""
-        self._capture_seq += 1
+    def _cg_capture(self, window_id: int):
+        """Capture one window in-process; avoid spawning screencapture per frame."""
+        try:
+            image = Quartz.CGWindowListCreateImage(
+                Quartz.CGRectNull,
+                Quartz.kCGWindowListOptionIncludingWindow,
+                window_id,
+                Quartz.kCGWindowImageBoundsIgnoreFraming,
+            )
+            if image is None:
+                return None
+            width = int(Quartz.CGImageGetWidth(image))
+            height = int(Quartz.CGImageGetHeight(image))
+            bpr = int(Quartz.CGImageGetBytesPerRow(image))
+            bpp = int(Quartz.CGImageGetBitsPerPixel(image))
+            info = int(Quartz.CGImageGetBitmapInfo(image))
+            if width <= 0 or height <= 0 or bpp != 32:
+                return None
+            # This display exposes kCGImageAlphaPremultipliedFirst |
+            # kCGImageByteOrder32Little, i.e. BGRA bytes in memory.  Fall back
+            # to the system screencapture path for any unexpected layout.
+            if not (info & Quartz.kCGImageAlphaPremultipliedFirst) or not (
+                info & Quartz.kCGImageByteOrder32Little
+            ):
+                return None
+            provider = Quartz.CGImageGetDataProvider(image)
+            data = Quartz.CGDataProviderCopyData(provider)
+            raw = np.frombuffer(bytes(data), dtype=np.uint8)
+            rows = raw.reshape(height, bpr)
+            bgra = rows[:, : width * 4].reshape(height, width, 4)
+            return np.ascontiguousarray(bgra[:, :, :3])
+        except Exception:
+            return None
+
+    def _screencapture_frame(self):
+        """Fallback capture path used only if Quartz capture fails."""
         path = os.path.join(self._tmpdir, "frame.png")
-        w = self.refresh_window()
-        ok = False
+        w = self.window
         for _ in range(3):
             res = subprocess.run(
                 ["screencapture", "-x", "-o", "-l", str(w.window_id), path],
@@ -86,16 +127,58 @@ class Mirror:
                 text=True,
             )
             if res.returncode == 0 and os.path.exists(path) and os.path.getsize(path) > 1000:
-                ok = True
-                break
+                frame = cv2.imread(path)
+                if frame is not None:
+                    return frame
             time.sleep(0.15)
-            w = self.refresh_window()
+            try:
+                w = self.refresh_window()
+            except Exception:
+                pass
+        raise RuntimeError("screencapture of the iPhone Mirroring window failed")
+
+    def grab(self):
+        """Capture the mirrored window as an in-memory BGR frame."""
+        w = self.window
+        frame = self._cg_capture(w.window_id)
+        if frame is None:
+            try:
+                w = self.refresh_window()
+            except Exception:
+                pass
+            frame = self._cg_capture(w.window_id)
+        if frame is None:
+            frame = self._screencapture_frame()
+        return frame
+
+    def capture(self) -> str:
+        """Backward-compatible helper: grab once and save a JPEG path."""
+        self._capture_seq += 1
+        frame = self.grab()
+        path = os.path.join(self._tmpdir, "frame.jpg")
+        ok = cv2.imwrite(path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         if not ok:
-            raise RuntimeError("screencapture of the iPhone Mirroring window failed")
+            raise RuntimeError("failed to save captured frame")
         return path
 
     # ------------------------------------------------------------------- clicks
     def activate(self) -> None:
+        try:
+            front = NSWorkspace.sharedWorkspace().frontmostApplication()
+            if front is not None and front.bundleIdentifier() == MIRROR_BUNDLE_ID:
+                return
+            apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(
+                MIRROR_BUNDLE_ID
+            )
+            if apps:
+                apps[0].activateWithOptions_(
+                    NSApplicationActivateIgnoringOtherApps
+                    | NSApplicationActivateAllWindows
+                )
+                time.sleep(0.12)
+                return
+        except Exception:
+            pass
         subprocess.run(
             ["osascript", "-e", 'tell application "iPhone Mirroring" to activate'],
             capture_output=True,

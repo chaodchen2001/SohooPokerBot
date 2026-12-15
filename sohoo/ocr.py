@@ -5,8 +5,9 @@ from dataclasses import dataclass
 import re
 from typing import Iterable, List, Optional, Sequence
 
+import cv2
 import Vision
-from Foundation import NSURL
+from Foundation import NSData, NSURL
 
 
 @dataclass
@@ -42,10 +43,7 @@ class OCR:
         self._request.setRecognitionLanguages_(list(languages))
         self._request.setUsesLanguageCorrection_(False)
 
-    def recognize(self, path: str, width: int, height: int) -> List[TextItem]:
-        handler = Vision.VNImageRequestHandler.alloc().initWithURL_options_(
-            NSURL.fileURLWithPath_(path), {}
-        )
+    def _recognize_handler(self, handler, width: int, height: int) -> List[TextItem]:
         handler.performRequests_error_([self._request], None)
         results = self._request.results() or []
         items: List[TextItem] = []
@@ -70,6 +68,34 @@ class OCR:
                 )
             )
         return items
+
+    def recognize(self, path: str, width: int, height: int) -> List[TextItem]:
+        handler = Vision.VNImageRequestHandler.alloc().initWithURL_options_(
+            NSURL.fileURLWithPath_(path), {}
+        )
+        return self._recognize_handler(handler, width, height)
+
+    def recognize_frame(
+        self,
+        frame,
+        width: int,
+        height: int,
+        jpeg_quality: int = 90,
+    ) -> List[TextItem]:
+        """OCR an in-memory BGR frame without writing a temporary image.
+
+        A JPEG data buffer avoids the per-frame PNG file write/read and the
+        short-lived ``screencapture`` subprocess.  The card recognizer still
+        works on the lossless raw frame.
+        """
+        ok, encoded = cv2.imencode(
+            ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)]
+        )
+        if not ok:
+            raise RuntimeError("failed to encode frame for OCR")
+        data = NSData.dataWithBytes_length_(encoded.tobytes(), len(encoded))
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
+        return self._recognize_handler(handler, width, height)
 
 
 # --------------------------------------------------------------------- helpers

@@ -98,12 +98,16 @@ def classify(items: Sequence[TextItem], width: int, height: int) -> str:
         return STATE_BET
     if ("確認" in text or "確定" in text) and ("取消" in text) and "加入" not in text:
         return STATE_CONFIRM
-    if "開始遊戲" in text or ("盲注" in text and "開始" in text and "遊戲" in text):
+    # A seat prompt/empty table can contain "盲注", "開始" and "遊戲" in
+    # "請等待下一局開始 ... 立即加入遊戲"; it must not be mistaken for the
+    # level dialog.  The real level dialog has the 開始遊戲 button or a
+    # 最小/最大 買入 label.
+    if "立即加入遊戲" in text or "點擊座位按鈕" in text:
+        return STATE_SEAT
+    if "開始遊戲" in text or ("最小" in text and "最大" in text and "買入" in text):
         return STATE_LEVEL
     if "返回大廳" in text and contains(text, ("切換牌桌", "規則說明", "短語語音")):
         return STATE_BACK
-    if "立即加入遊戲" in text or "點擊座位按鈕" in text:
-        return STATE_SEAT
     if "選擇牌桌" in text:
         return STATE_LOBBY
     if "請等待下一局" in text:
@@ -305,6 +309,47 @@ def parse_blind(items: Sequence[TextItem], width: int, height: int) -> Optional[
         return None
     cands.sort(key=lambda x: x[0])
     it = cands[0][1]
+    m = _BLIND_FRACTION_RE.search(compact(it.text))
+    if not m:
+        return None
+
+    def val(num, unit):
+        v = float(num.replace(",", ""))
+        unit = (unit or "").upper()
+        return v * {"K": 1e3, "M": 1e6, "B": 1e9, "": 1}[unit]
+
+    return val(m.group(1), m.group(2)), val(m.group(3), m.group(4)), it.text
+
+
+def parse_buyin_range(
+    items: Sequence[TextItem], width: int, height: int
+) -> Optional[Tuple[float, float, str]]:
+    """Read the selected table's minimum/maximum buy-in from the level dialog."""
+    label = next(
+        (
+            it
+            for it in items
+            if "最小" in compact(it.text)
+            and "最大" in compact(it.text)
+            and "買入" in compact(it.text)
+        ),
+        None,
+    )
+    if label is None:
+        return None
+    candidates = []
+    for it in items:
+        t = compact(it.text)
+        if "/" not in t or it.cx <= 0.5 * width:
+            continue
+        if not _BLIND_FRACTION_RE.search(t):
+            continue
+        d = abs(it.cy - label.cy) if label is not None else it.cy
+        candidates.append((d, it))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0])
+    it = candidates[0][1]
     m = _BLIND_FRACTION_RE.search(compact(it.text))
     if not m:
         return None

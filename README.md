@@ -10,60 +10,53 @@
 
 ## 技术栈
 - 开发语言：python3
-- 核心决策库：OpenSpiel（v0.1/v0.2 可选）
-- AI决策（v0.2 可选）：DeepSeek Chat Completions API（OpenAI 兼容）
-- 图片识别/牌面分析: Apple Vision + OpenCV
+- 核心决策：DeepSeek Chat Completions API（OpenAI 兼容；v0.3 起唯一引擎，OpenSpiel 已移除）
+- 图片识别/牌面分析：Apple Vision + OpenCV
+- 截屏：Quartz 进程内窗口捕获（v0.3）
 - 自动点击：随意
 - 自动点击离散程度/空间熵增：NumPy、SciPy
 
 ## 安装与运行
 
-环境：macOS（已授权屏幕录制与辅助功能），Python 3.9。依赖见 `requirements.txt`（pyobjc、OpenCV、NumPy、SciPy、OpenSpiel）。
+环境：macOS（已授权屏幕录制与辅助功能），Python 3.9+。依赖见 `requirements.txt`（pyobjc、OpenCV、NumPy、SciPy；不再包含 OpenSpiel）。
 
 ```shell
 pip3 install -r requirements.txt
 
+# API key（v0.3 起 AI 为唯一决策引擎，必须设置）
+export MY_DS_APIKEY="你的 DeepSeek API Key"
+
 # 程序入口（仓库内 bin/sohoo，或已链接到 ~/.local/bin/sohoo）
 ./bin/sohoo -l 20k -h 10
-sohoo -l 20k -h 10 -a normal
 
 # 可选参数
 #   -l LEVEL      牌局级别；20k 表示盲注 10K/20K
 #   -h HANDS      要玩的手数
-#   -a STYLE      策略松紧：tight / normal / loose，默认 normal
-#   --debug        保存每一步截图到 logs/debug_<时间>/
+#   --debug        保存关键帧到 logs/debug_<时间>/（JPEG）
 #   --no-social    关闭随机聊天/表情
 #   --no-entropy   关闭随机空闲点击
 #   --seed N       固定随机种子（复现测试用）
 #   --max-minutes  总超时保护
-
-# v0.2 新增（AI 决策为可选模式；默认决策系统仍是 OpenSpiel）
-#   --decision open_spiel | ai       默认 open_spiel；设为 ai 使用 DeepSeek
-#   --ai-api-key-env NAME            API key 所在环境变量，默认 MY_DS_APIKEY
-#   --ai-model NAME                  AI 模型，默认 deepseek-chat
-#   --ai-base-url URL                OpenAI 兼容接口地址，默认 https://api.deepseek.com
-#   --ai-prompt FILE                 可编辑的系统提示词文件
+#
+#   --decision ai  v0.2 兼容参数；AI 是唯一后端，OpenSpiel 已移除
+#   --ai-api-key-env NAME            API key 环境变量，默认 MY_DS_APIKEY
+#   --ai-model NAME                  默认 deepseek-chat
+#   --ai-base-url URL                默认 https://api.deepseek.com
+#   --ai-prompt FILE                 可编辑系统提示词
 #   --ai-timeout / --ai-temperature / --ai-max-tokens / --ai-cache-seconds
-#   --no-ai-fallback                 AI 失败时不回退 OpenSpiel
+#                                    --ai-max-tokens 默认仅 64
+# 已移除：-a/--aggression、--no-ai-fallback、--decision open_spiel
 ```
 
 脚本从**大厅**启动，自动选择牌桌、调整为 10K/20K 并坐下；打满指定手数后通过菜单返回大厅。
 
-### v0.2 使用 AI 决策
+### v0.3 运行说明
 
-```shell
-export MY_DS_APIKEY="你的 DeepSeek API Key"
-sohoo -l 20k -h 10 --decision ai
-# 可选：--ai-model deepseek-reasoner
-#       --ai-prompt /path/to/custom_gto_prompt.md
-#       --no-ai-fallback
-```
-
-- 默认决策系统仍是 `open_spiel`；**加 `--decision ai` 才切换到 AI**。
-- AI 模式默认调用 DeepSeek API；模型为 `deepseek-chat`，接口为 `https://api.deepseek.com`，API key 默认读取 `MY_DS_APIKEY`。
-- 可用 `--ai-base-url`/`--ai-model`/`--ai-api-key-env` 改接其他 OpenAI 兼容服务。
-- 系统提示词默认位于 `sohoo/prompts/gto_system_prompt.md`，可直接编辑，无需改代码；也可用 `--ai-prompt` 指定另一个文件。程序每次决策都会重新读取提示词和牌局状态。
-- AI 决策失败（超时、网络、非法 JSON 等）时默认回退到 OpenSpiel（`--no-ai-fallback` 可关闭）；相同状态在 `--ai-cache-seconds`（默认 8 秒）内复用 AI 结果，避免重复请求导致超时。
+- **AI 唯一后端**：每次决策只要求 AI 返回执行结果，默认 `{"action":"fold|check_call|raise","preset":"...|null"}`；解释、equity/reason 等字段不再请求。AI 请求失败时由自动化层执行安全过牌/弃牌，不再回退 OpenSpiel。
+- **手牌记录**：每手结束自动写入 `logs/history_<时间>_actions.csv`（所有玩家逐动作）、`logs/history_<时间>_hands.csv`（Hero 桌面后手/本手净变化/累计净变化）和 `logs/history_<时间>.md`（可读复盘）。运行日志会打印三个路径。动作金额由后手变化推断，受 OCR、牌桌费用/奖池影响可能是近似值；超时自动弃牌等隐藏动作可能不可见；切换牌桌时桌面后手可能重置，资金曲线是桌面后手曲线，不等于账户余额曲线。
+- **自动切桌**：达到随机 30–50 手间隔后，在每个手牌结束检查一次；当 Hero 后手低于 `2 × 最大带入` 时，使用牌桌菜单的 `切換牌桌` 继续游戏。带入从选择牌桌界面的 `最小/最大 買入` 解析，假设当前勾选 `最大買入`。
+- **能耗/速度**：截图改用进程内 Quartz 窗口捕获，不再每帧启动 `screencapture`；Vision OCR 使用内存 JPEG（默认质量 90），高分辨率 2x 座位识别只在手牌开始时执行；点击激活优先使用 Cocoa，失败才回退 osascript。
+- **界面说明**：当前游戏牌桌的返回菜单入口实际在左上角（参考图 `temp/back.png`，需求写成右上角）；切桌流程沿用该返回按钮打开菜单后点击 `切換牌桌`，在新牌桌出现座位提示时自动入座。
 
 ## 游戏界面参考图
 ./temp/tap_palyer.png           点击[其他玩家]头像时
@@ -121,6 +114,8 @@ sohoo -l 60k -h 100 -a tight
 
 
 ### v0.2
+> 历史版本说明。v0.3 已彻底移除 OpenSpiel；当前 AI 只返回 `action`/`preset`，不再请求 equity/reason 等字段，也不再回退 OpenSpiel。以下 v0.2 段落仅作历史记录。
+
 我认为OpenSpiel策略过于鱼了；我打算把决策系统换成 AI决策；OpenSpiel可以保留，新增一个命令行参数可以让我把决策系统切换到ai决策；把ai决策和OpenSpiel决策模块化，默认使用DeepSeek的API接口，然后我将在环境变量中定义APIkey，唯一注意的点可能是在提示词中和AI约定好输入输出格式，因为当前的策略是按照OpenSpiel的输出格式设计的，那这一块尽量不要改，让AI的决策输出跟OpenSpiel一样就行了，然后让AI尽量按照GTO的打法进行决策，给AI的系统提示词设置为项目路径下的文件，我可以不用改代码就能对AI的策略做出调整；此次开发任务暂没有真机测试环节，所以镜像中没有正在使用的iPhone；代码开发完成后告诉我即可；另外开发之前使用git工具对当前版本做一下本地的commit；以便将来随时可以回滚到当前v0.1版本；
 
 #### v0.2 实现说明
@@ -136,3 +131,22 @@ sohoo -l 60k -h 100 -a tight
   ```
   覆盖 AI 请求/解析/缓存/回退、CLI 参数/缺少 key、引擎工厂、牌桌上下文（所有后手与可用动作）以及 OpenSpiel 的 `table` 兼容。另使用 `MY_DS_APIKEY` 实测了 DeepSeek Chat API 连接和 JSON 输出格式（测试未操作 iPhone）。
 - **回滚点**：开发前已对 v0.1 代码做本地提交 `98947ef`（tag `v0.1-baseline`）。
+
+
+### v0.3
+### 版本需求
+- [x] 彻底移除OpenSpiel策略相关代码和库
+- [x] 电脑运行该程序是发热比较严重，程序需要做能耗优化，比如降低截图质量或者采用区域截图？或者更换截屏逻辑？
+- [x] 限制ai api接口的返回内容大小，主要用于节省token消耗，理论上ai只需要返回执行结果就行(call/check/ford之类的) 而不必解释为什么这么做
+- [x] 把每一手牌从枪口的行动一直到这一手牌结束，把所有玩家的行动路径保存下来，以及资金曲线，用csv或者md的格式，后续可以用于ai的学习复盘以及用可视化界面展示历史战局；
+- [x] 行动速度是否还有优化空间，从截图->提取牌面信息->ai决策->模拟点击这个过程，我感觉截图这里也可以适当降低图片质量或者保存为jpg格式等，尽量优化一下；
+- [x] 每30-50手牌时，并且筹码量低于2倍带入时，点击右上角的返回->再点击切换牌桌，然后继续游戏；
+
+#### v0.3 实现说明
+- **OpenSpiel 移除**：删除 `sohoo/advisor.py`、`sohoo/engines.py`；从依赖中移除 OpenSpiel；移除 `-a/--aggression`、`--no-ai-fallback` 及 `--decision open_spiel`。AI 成为唯一引擎；`--decision ai` 作为 v0.2 兼容参数保留。
+- **最小 AI 输出**：提示词只要求 `action` 和 raise 时的 `preset`；AI 请求不再要求 `equity/share/pot_odds/reason/opponents`；默认 `--ai-max-tokens 64`。AI 请求失败时由自动化层执行安全过牌/弃牌，不再回退 OpenSpiel。
+- **能耗/速度**：截图改为进程内 Quartz 窗口捕获，不再逐帧启动 `screencapture`；Vision OCR 直接使用内存 JPEG，避免临时 PNG 文件；只在手牌开始时运行 2x 高分辨率座位识别；窗口信息缓存、点击激活优先使用 Cocoa。实测运行期间没有新的 `screencapture` 进程；系统已有的 `systemstatusd` 高 CPU 是屏幕捕获旧问题，需要在系统层面重启该守护进程/重启 Mac 才会恢复。
+- **手牌记录**：`history.py` 逐帧读取座位动作标签、后手和底池，按牌桌行动顺序写入每手从 UTG 开始的动作路径；输出三个文件：`logs/history_<时间>_actions.csv`、`logs/history_<时间>_hands.csv`、`logs/history_<时间>.md`。包含 Hero 桌面后手/本手净变化/累计净变化的资金曲线、公共牌、初始后手和每个动作的后手/底池。只记录屏幕可见动作，超时自动弃牌等隐藏动作可能缺失；金额由后手变化推断，可能受 OCR、费用和奖池影响；切换牌桌时桌面后手会重置，因此资金曲线是桌面后手曲线，不是账户总余额曲线。
+- **自动切桌**：随机间隔 30–50 手（`switch_interval`）；达到间隔后每个手牌结束检查，Hero 后手低于 `2 × 最大带入` 时打开返回菜单并点击 `切換牌桌`。带入从选桌界面 `最小/最大 買入` 解析，假设勾选 `最大買入`；实际牌桌返回按钮在左上角，新牌桌出现座位提示时自动入座。`切換牌桌` 的完整流程已用真机镜像自测（强制间隔 1 手）：返回菜单 → 切換牌桌 → 新桌座位提示 → 入座 → 继续下一手。
+- **测试**：离线 `python3 -m unittest discover -s tests -v` 共 26 项通过；使用 `MY_DS_APIKEY` 实测 DeepSeek 最小 JSON 输出；真机镜像完成 1 手完整自测（截图→牌面→AI→点击→历史）、强制切桌自测（2 手），以及最后一次从大厅开始的 1 手完整运行并成功返回大厅。验证时未发现新的 `screencapture` 调用。
+- **已知限制**：自动动作追踪依赖画面上的座位标签，隐藏动作/超时自动弃牌可能漏记；动作金额为后手差分推断，不是完美日志。需要精确牌局历史时应以游戏内为准。

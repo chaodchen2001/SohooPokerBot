@@ -1,8 +1,7 @@
 """Shared decision record and engine interface.
 
-Both the OpenSpiel engine and the AI engine produce exactly this Decision
-shape, so the automation layer never needs to know which backend made the
-decision.
+The automation layer consumes only the executable action and (for a raise)
+the game's bet preset.  The AI backend is the sole engine as of v0.3.
 """
 from __future__ import annotations
 
@@ -20,12 +19,8 @@ ACTIONS = ("fold", "check_call", "raise")
 @dataclass
 class Decision:
     action: str  # fold | check_call | raise
-    preset: Optional[str]  # 1/2底池 | 全底池 | 2倍底池 | ALL IN
-    equity: float
-    share: float
-    pot_odds: Optional[float]
-    reason: str
-    opponents: int
+    preset: Optional[str] = None  # 1/2底池 | 全底池 | 2倍底池 | ALL IN
+    reason: str = ""
 
 
 class DecisionEngine(Protocol):

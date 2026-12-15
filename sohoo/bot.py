@@ -4,7 +4,6 @@ from __future__ import annotations
 import logging
 import os
 import random
-import tempfile
 import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
@@ -12,13 +11,18 @@ from typing import List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from .ai_advisor import AIConfig
+from .ai_advisor import AIConfig, AIDecisionAdvisor
 from .cards import Card, CardRecognizer
 from .decision import Decision, DecisionEngine, PRESETS
-from .engines import build_decision_engine
+from .history import HandHistory
 from .mirror import Mirror
-from .ocr import OCR, TextItem, compact, joined_text, parse_amount_text
-from .positions import SEAT_ORDER, TablePositions, read_table_positions
+from .ocr import OCR, TextItem, compact, joined_text
+from .positions import (
+    SEAT_ORDER,
+    TablePositions,
+    read_seat_snapshot,
+    read_table_positions,
+)
 from .screen import (
     action_bar_is_active,
     STATE_BACK,
@@ -39,6 +43,7 @@ from .screen import (
     parse_action_bar,
     parse_bet_panel,
     parse_blind,
+    parse_buyin_range,
     parse_pot,
 )
 from .social import PxRect, SocialManager, SpatialClicker
@@ -54,6 +59,8 @@ LEVEL_MINUS = PxRect(0.173, 0.586, 0.202, 0.638)
 LEVEL_PLUS = PxRect(0.798, 0.586, 0.827, 0.638)
 CLOSE_OVERLAY_POINT = PxRect(0.73, 0.16, 0.80, 0.25)
 PROFILE_CLOSE = PxRect(0.282, 0.132, 0.314, 0.178)
+# The top-right X of the table-selection/level dialog.
+LEVEL_CLOSE = PxRect(0.932, 0.150, 0.956, 0.195)
 
 # Only narrow inert gaps between the avatars/buttons are used.  Wider regions
 # (especially beside the left seat) can hit a player avatar and open a profile.
@@ -98,10 +105,9 @@ class Bot:
         entropy: bool = True,
         seed: Optional[int] = None,
         max_minutes: float = 30.0,
-        aggression: str = "normal",
-        decision_system: str = "open_spiel",
         ai_config: Optional[AIConfig] = None,
-        ai_fallback: bool = True,
+        history_dir: Optional[str] = None,
+        history_stem: Optional[str] = None,
     ):
         self.level_bb = int(level_bb)
         self.goal_hands = int(hands)
@@ -114,14 +120,21 @@ class Bot:
         self.mirror = Mirror()
         self.ocr = OCR()
         self.cards = CardRecognizer()
-        self.aggression = aggression
-        self.decision_system = decision_system
-        self.advisor: DecisionEngine = build_decision_engine(
-            decision_system,
-            self.level_bb,
-            aggression=aggression,
-            ai_config=ai_config,
-            ai_fallback=ai_fallback,
+        self.advisor: DecisionEngine = AIDecisionAdvisor(ai_config or AIConfig())
+        self.buyin_amount: Optional[float] = None
+        self.buyin_min: Optional[float] = None
+        self.buyin_max: Optional[float] = None
+        self._last_buyin_logged: Optional[tuple] = None
+        self.switch_min_hands = 30
+        self.switch_max_hands = 50
+        self.switch_buyin_multiple = 2.0
+        self.switch_interval = self.rng.randint(
+            self.switch_min_hands, self.switch_max_hands
+        )
+        self.last_switch_hand = 0
+        self.history = HandHistory(
+            history_dir or os.path.join(os.getcwd(), "logs"),
+            history_stem,
         )
         self.clicker = SpatialClicker(seed=seed)
         self.social = SocialManager(enabled=social, seed=seed)
@@ -209,8 +222,8 @@ class Bot:
         try:
             os.makedirs(self.debug_dir, exist_ok=True)
             self.debug_seq += 1
-            path = os.path.join(self.debug_dir, f"{self.debug_seq:04d}_{tag}.png")
-            cv2.imwrite(path, frame)
+            path = os.path.join(self.debug_dir, f"{self.debug_seq:04d}_{tag}.jpg")
+            cv2.imwrite(path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         except Exception:
             pass
 
@@ -258,6 +271,12 @@ class Bot:
 
     # ------------------------------------------------------------- state reset
     def _reset_hand_state(self):
+        if getattr(self, "history", None) is not None:
+            self.history.end_hand(
+                board=self.current_board,
+                positions=self.hand_positions,
+                reason="hand end",
+            )
         self.hand_counted = False
         self.acted_this_hand = False
         self.acted_signature = None
@@ -278,6 +297,7 @@ class Bot:
         self.hero_allin = False
         self._pos_items_frame = None
         self._pos_items_cache = None
+        self._pos_items_high_res = None
         self.final_hand_deadline = None
         self.panel_acted_at = 0.0
         self.panel_preset_clicked = False
@@ -323,11 +343,23 @@ class Bot:
         self.hero_allin = False
         self._pos_items_frame = None
         self._pos_items_cache = None
+        self._pos_items_high_res = None
         self._reset_bet_flow()
+        if self.ui_goal == "switching":
+            self._log(logging.INFO, "table switch completed; new hand started")
+            self.ui_goal = None
         self.switch_attempts = 0
         self.social.plan_for_hand(self.hand_count, self.goal_hands)
         if self.hand_count >= self.goal_hands:
             self.final_hand_deadline = now + 240.0
+        self.history.start_hand(
+            self.hand_count,
+            hole,
+            [],
+            None,
+            buy_in=self.buyin_amount,
+            big_blind=self.level_bb,
+        )
         self._log(
             logging.INFO,
             "=== HAND %d/%d started: %s %s ===",
@@ -341,31 +373,50 @@ class Bot:
     def run(self) -> bool:
         self._log(
             logging.INFO,
-            "sohoo starting: level=%s (big blind %s), hands=%d, social=%s, entropy=%s, aggression=%s, decision=%s",
+            "sohoo starting: level=%s (big blind %s), hands=%d, social=%s, entropy=%s, decision=%s",
             self.level_bb,
             self.level_bb,
             self.goal_hands,
             self.social_enabled,
             self.entropy_enabled,
-            self.aggression,
             self.advisor.describe(),
         )
+        self._log(
+            logging.INFO,
+            "history files: report=%s actions=%s hands=%s",
+            self.history.report_path,
+            self.history.actions_path,
+            self.history.hands_path,
+        )
+        self._log(
+            logging.INFO,
+            "table switch policy: every %d-%d hands while hero stack < %.1fx max buy-in",
+            self.switch_min_hands,
+            self.switch_max_hands,
+            self.switch_buyin_multiple,
+        )
         started = time.monotonic()
-        while not self.done:
-            if time.monotonic() - started > self.max_seconds:
-                self._log(logging.ERROR, "global timeout reached; stopping bot")
-                break
-            try:
-                self.step()
-                self._consecutive_errors = 0
-            except Exception:
-                self._consecutive_errors += 1
-                LOG.exception("error in step (consecutive=%d)", self._consecutive_errors)
-                if self._consecutive_errors >= 6:
-                    self._log(logging.ERROR, "too many consecutive errors; stopping")
+        try:
+            while not self.done:
+                if time.monotonic() - started > self.max_seconds:
+                    self._log(logging.ERROR, "global timeout reached; stopping bot")
                     break
-                time.sleep(0.8)
-            time.sleep(0.10)
+                try:
+                    self.step()
+                    self._consecutive_errors = 0
+                except Exception:
+                    self._consecutive_errors += 1
+                    LOG.exception("error in step (consecutive=%d)", self._consecutive_errors)
+                    if self._consecutive_errors >= 6:
+                        self._log(logging.ERROR, "too many consecutive errors; stopping")
+                        break
+                    time.sleep(0.8)
+                time.sleep(0.10)
+        finally:
+            try:
+                self.history.close()
+            except Exception:
+                LOG.exception("failed to close hand history")
         self._log(
             logging.INFO,
             "sohoo finished: hands=%d/%d clicks=%d spatial_entropy=%.3f bits social=%s",
@@ -379,12 +430,9 @@ class Bot:
 
     def step(self):
         now = time.monotonic()
-        path = self.mirror.capture()
-        frame = cv2.imread(path)
-        if frame is None:
-            raise RuntimeError("captured frame could not be read")
+        frame = self.mirror.grab()
         height, width = frame.shape[:2]
-        items = self.ocr.recognize(path, width, height)
+        items = self.ocr.recognize_frame(frame, width, height)
         state = classify(items, width, height)
         hole = self.cards.read_hole(frame)
         board = self.cards.read_board(frame)
@@ -495,6 +543,12 @@ class Bot:
                     self.current_board = list(board)
 
         # End-of-hand / between-hands bookkeeping.
+        if state == STATE_WAITING and self.hand_counted:
+            # The waiting screen still shows final stacks but its small numbers
+            # are easily confused with timers; keep the last in-game pot.
+            self._observe_history(
+                items, width, height, self.current_board, include_pot=False
+            )
         if state in RESET_STATES:
             if self.hand_counted:
                 self._log(logging.INFO, "hand %d ended (state=%s)", self.hand_count, state)
@@ -540,6 +594,12 @@ class Bot:
                 self._begin_exit(state, items, width, height, now)
                 return
 
+        if (
+            self.hand_counted
+            and state in (STATE_GAME, STATE_BET, STATE_CONFIRM)
+        ):
+            self._observe_history(items, width, height, self.current_board)
+
         if state == STATE_LOBBY:
             self._handle_lobby(items, width, height, now)
             return
@@ -565,10 +625,12 @@ class Bot:
             self._handle_in_game(items, frame, hole, board, width, height, now)
             return
         if state == STATE_WAITING:
-            # waiting for the next hand: nothing to click, social/idle not allowed
+            # waiting for the next hand: social/idle not allowed
             if self.ui_goal == "switching" and now - self.ui_switched_at > 0.5:
                 self._log(logging.INFO, "table switch completed")
                 self.ui_goal = None
+            if self.ui_goal is None and self._should_switch_tables():
+                self._start_periodic_table_switch(width, height, now)
             return
         if state == STATE_UNKNOWN:
             close = None
@@ -649,21 +711,46 @@ class Bot:
         self.panel_confirm_clicked = False
         self.panel_click_index = 0
 
-    def _position_items(self, frame, items, width, height):
-        """Combine normal OCR with an upscaled pass for small seat text.
+    def _observe_history(self, items, width, height, board, include_pot: bool = True):
+        """Feed one frame of seat labels/stacks to the hand recorder."""
+        if not self.hand_counted or getattr(self, "history", None) is None:
+            return
+        labels, stacks = read_seat_snapshot(items, width, height)
+        board_cards = board or []
+        pot = None
+        if include_pot:
+            try:
+                pot = parse_pot(items, len(board_cards), width, height)
+            except Exception:
+                pot = None
+        self.history.observe(
+            hand_number=self.hand_count,
+            board=board_cards,
+            labels=labels,
+            stacks=stacks,
+            pot=pot,
+            positions=self.hand_positions,
+        )
 
-        The top seats' stack labels and blinds are small and Vision sometimes
-        misses them at the raw 1324x688 resolution.  This supplemental pass is
-        only used for position/stack parsing.
+    def _position_items(self, frame, items, width, height, high_res: bool = True):
+        """Combine normal OCR with an optional upscaled pass for seat text.
+
+        The top seats' stack labels and blinds are small enough that Vision can
+        miss them at 1x.  We only pay for the 2x pass at hand start (and while
+        the dealer is still unknown); mid-hand turns use the cheap 1x OCR and
+        the frozen lineup from the hand start.
         """
-        if self._pos_items_frame is frame and self._pos_items_cache is not None:
+        if (
+            self._pos_items_frame is frame
+            and self._pos_items_cache is not None
+            and self._pos_items_high_res == high_res
+        ):
             return self._pos_items_cache
         merged = list(items)
-        try:
-            up = cv2.resize(frame, (width * 2, height * 2), interpolation=cv2.INTER_CUBIC)
-            tmp = os.path.join(tempfile.gettempdir(), "sohoo_ocr_pos.png")
-            if cv2.imwrite(tmp, up):
-                hi = self.ocr.recognize(tmp, width * 2, height * 2)
+        if high_res:
+            try:
+                up = cv2.resize(frame, (width * 2, height * 2), interpolation=cv2.INTER_CUBIC)
+                hi = self.ocr.recognize_frame(up, width * 2, height * 2, jpeg_quality=95)
                 cutoff = 0.84 * height
                 for it in hi:
                     x0, y0 = it.x0 / 2.0, it.y0 / 2.0
@@ -671,10 +758,11 @@ class Bot:
                     if y0 > cutoff:
                         continue
                     merged.append(TextItem(it.text, it.confidence, x0, y0, x1, y1))
-        except Exception:
-            LOG.exception("high-resolution position OCR failed")
+            except Exception:
+                LOG.exception("high-resolution position OCR failed")
         self._pos_items_frame = frame
         self._pos_items_cache = merged
+        self._pos_items_high_res = high_res
         return merged
 
     @staticmethod
@@ -765,7 +853,7 @@ class Bot:
         # once players start to act.
         positions = read_table_positions(
             frame,
-            self._position_items(frame, items, width, height),
+            self._position_items(frame, items, width, height, high_res=False),
             width,
             height,
             previous=self.hand_positions,
@@ -850,15 +938,11 @@ class Bot:
                 table=self._decision_table(positions, bar),
             )
         except Exception:
-            LOG.exception("advisor failed; folding/checking for safety")
+            LOG.exception("AI decision failed; folding/checking for safety")
             decision = Decision(
                 "check_call" if bar.call_kind == "check" else "fold",
                 None,
-                0.0,
-                0.0,
-                None,
-                "advisor error fallback",
-                max(1, opp),
+                "AI decision failed; safe fallback",
             )
         # The strategy speaks in fold / check-or-call / raise terms.  Clamp it
         # to the buttons the game actually offers.  A check intention with no
@@ -870,16 +954,13 @@ class Bot:
         ):
             decision.action = "fold"
             decision.preset = None
-            decision.reason += "; wanted check but not offered -> fold"
+            decision.reason = (decision.reason + "; " if decision.reason else "") + "wanted check but not offered -> fold"
         self._log(
             logging.INFO,
-            "DECISION: %s preset=%s equity=%.3f share=%.3f pot_odds=%s reason=%s",
+            "DECISION: %s preset=%s%s",
             decision.action,
             decision.preset,
-            decision.equity,
-            decision.share,
-            "?" if decision.pot_odds is None else f"{decision.pot_odds:.3f}",
-            decision.reason,
+            f" reason={decision.reason}" if decision.reason else "",
         )
 
         if self.dry_run:
@@ -1173,12 +1254,9 @@ class Bot:
             else:
                 self._click_rect(SELF_AVATAR, "open emote")
             time.sleep(0.35)
-            path = self.mirror.capture()
-            frame = cv2.imread(path)
-            if frame is None:
-                return
+            frame = self.mirror.grab()
             h, w = frame.shape[:2]
-            items = self.ocr.recognize(path, w, h)
+            items = self.ocr.recognize_frame(frame, w, h)
             state = classify(items, w, h)
             self._save_debug(frame, f"social_{kind}_panel")
             if kind == "chat" and state == STATE_CHAT:
@@ -1213,10 +1291,8 @@ class Bot:
                 self._close_overlay(w, h)
                 if self.debug:
                     time.sleep(0.35)
-                    p2 = self.mirror.capture()
-                    f2 = cv2.imread(p2)
-                    if f2 is not None:
-                        self._save_debug(f2, f"emote_sent_{label}")
+                    f2 = self.mirror.grab()
+                    self._save_debug(f2, f"emote_sent_{label}")
                 self.social.mark_done("emote")
                 self._log(logging.INFO, "sent random emote: %s", label)
             else:
@@ -1297,6 +1373,24 @@ class Bot:
                 self._last_unknown_log = now
                 self._log(logging.WARNING, "level dialog: could not read blind; OCR=%s", joined_text(items)[:240])
             return
+        buyin = parse_buyin_range(items, width, height)
+        if buyin is not None:
+            lo, hi, raw = buyin
+            self.buyin_min = lo
+            self.buyin_max = hi
+            self.buyin_amount = hi
+            key = (lo, hi)
+            if key != self._last_buyin_logged:
+                self._last_buyin_logged = key
+                self._log(
+                    logging.INFO,
+                    "level dialog buy-in range %s (min=%s max=%s); auto-buy-in assumed max, "
+                    "switch threshold=%s",
+                    raw,
+                    f"{lo:,.0f}",
+                    f"{hi:,.0f}",
+                    f"{hi * self.switch_buyin_multiple:,.0f}",
+                )
         small, big, raw = blind
         if abs(big - self.level_bb) < 1e-6:
             if now - self.start_click_at < 3.0:
@@ -1330,7 +1424,11 @@ class Bot:
         if self.hand_count >= self.goal_hands:
             return
         if self.ui_goal in ("switch", "switching"):
-            return
+            # "切換牌桌" may land at a new empty table and ask us to take a
+            # seat.  The switch itself is complete once we are at this prompt;
+            # allow the normal seat-joining flow to continue.
+            self._log(logging.INFO, "table switch completed; joining new table seat")
+            self.ui_goal = None
         text = joined_text(items)
         if any(s in text for s in ("已滿", "已满", "牌桌已滿", "full")):
             self._log(logging.WARNING, "table is full; switching tables")
@@ -1348,6 +1446,44 @@ class Bot:
         if now - self.seat_prompt_since > 8.0 or (self.seat_click_count >= 2 and now - self.seat_last_click_at > 3.0):
             self._log(logging.WARNING, "could not join seat; switching tables")
             self._start_switch(width, height, now)
+
+    def _should_switch_tables(self) -> bool:
+        if self.exiting or self.ui_goal:
+            return False
+        if self.hand_count <= 0 or self.hand_count >= self.goal_hands:
+            return False
+        if self.hand_count - self.last_switch_hand < self.switch_interval:
+            return False
+        if not self.buyin_amount or self.buyin_amount <= 0:
+            return False
+        hero_stack = self.history.last_hero_stack()
+        if hero_stack is None:
+            return False
+        threshold = self.buyin_amount * self.switch_buyin_multiple
+        return hero_stack < threshold
+
+    def _start_periodic_table_switch(self, width, height, now):
+        if not self._should_switch_tables():
+            return
+        hero_stack = self.history.last_hero_stack()
+        threshold = self.buyin_amount * self.switch_buyin_multiple
+        self._log(
+            logging.INFO,
+            "periodic table switch: hands_since_switch=%d (interval=%d), "
+            "hero_stack=%s < threshold=%s (buy_in=%s x %.1f)",
+            self.hand_count - self.last_switch_hand,
+            self.switch_interval,
+            f"{hero_stack:,.0f}" if hero_stack is not None else "?",
+            f"{threshold:,.0f}",
+            f"{self.buyin_amount:,.0f}",
+            self.switch_buyin_multiple,
+        )
+        # Do not re-trigger during the switch itself or immediately after it.
+        self.last_switch_hand = self.hand_count
+        self.switch_interval = self.rng.randint(
+            self.switch_min_hands, self.switch_max_hands
+        )
+        self._start_switch(width, height, now)
 
     def _start_switch(self, width, height, now):
         if self.ui_goal in ("switch", "switching"):
@@ -1427,6 +1563,12 @@ class Bot:
     def _begin_exit(self, state, items, width, height, now):
         if self.exiting:
             return
+        if getattr(self, "history", None) is not None:
+            self.history.end_hand(
+                board=self.current_board,
+                positions=self.hand_positions,
+                reason="exit",
+            )
         self.exiting = True
         self.exit_started_at = now
         self.ui_goal = "exit"
@@ -1443,8 +1585,12 @@ class Bot:
             self.done = True
             return
         if state == STATE_LEVEL:
-            # Already out of the table; just wait for the lobby.
-            self._log(logging.INFO, "exit: level dialog seen while returning to lobby")
+            # Returning from a switched table can land on the selection dialog
+            # instead of the lobby.  Close it so the run can finish.
+            if now - self.menu_click_at > 1.2:
+                self._log(logging.INFO, "exit: closing level dialog")
+                self._click_rect(LEVEL_CLOSE, "exit: close level dialog")
+                self.menu_click_at = now
             return
         if state == STATE_BACK:
             if now - self.menu_click_at < 1.2:

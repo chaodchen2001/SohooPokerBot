@@ -4,4 +4,3 @@ opencv-python>=4.7
 pyobjc-framework-Quartz>=9.0
 pyobjc-framework-Vision>=9.0
 pyobjc-framework-Cocoa>=9.0
-open_spiel>=1.6

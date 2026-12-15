@@ -1,8 +1,9 @@
-"""AI decision engine using DeepSeek's OpenAI-compatible chat API.
+"""Minimal AI decision engine using DeepSeek's OpenAI-compatible chat API.
 
-The OpenSpiel engine remains available as a fallback.  This module only needs
-the standard library; the API key is read from an environment variable and is
-never written to logs.
+The model only needs to return the executable action and (for a raise) one of
+the game's bet presets.  Larger reasoning fields are not requested, keeping
+the response small and the decision fast.  All strategy text lives in the
+editable system-prompt file.
 """
 from __future__ import annotations
 
@@ -41,7 +42,7 @@ class AIConfig:
     prompt_path: Optional[str] = None
     timeout: float = 4.5
     temperature: float = 0.2
-    max_tokens: int = 400
+    max_tokens: int = 64
     cache_seconds: float = 8.0
 
     def resolved_prompt_path(self) -> str:
@@ -59,9 +60,8 @@ class AIConfig:
 class AIDecisionAdvisor:
     """Decision engine backed by an OpenAI-compatible chat completion API."""
 
-    def __init__(self, config: AIConfig, fallback: Optional[object] = None):
+    def __init__(self, config: AIConfig):
         self.config = config
-        self.fallback = fallback
         self.api_key = config.api_key()
         self.prompt_path = config.resolved_prompt_path()
         if not os.path.isfile(self.prompt_path):
@@ -75,10 +75,9 @@ class AIDecisionAdvisor:
         self._cache: Optional[tuple] = None
 
     def describe(self) -> str:
-        fb = "open_spiel" if self.fallback is not None else "none"
         return (
             f"ai(model={self.config.model}, base_url={self.base_url}, "
-            f"prompt={self.prompt_path}, fallback={fb})"
+            f"prompt={self.prompt_path})"
         )
 
     # --------------------------------------------------------------- public API
@@ -131,33 +130,13 @@ class AIDecisionAdvisor:
                     LOG.debug("using cached AI decision")
                     return replace(cached_decision)
             raw_content = self._call_api(system_prompt, state)
-            decision = self._parse_decision(raw_content, state, hero=hero, board=board)
+            decision = self._parse_decision(raw_content, state)
             if self.config.cache_seconds > 0:
                 self._cache = (cache_key, time.monotonic(), decision)
             return replace(decision)
+        except AIDecisionError:
+            raise
         except Exception as exc:
-            if self.fallback is not None:
-                LOG.warning(
-                    "AI decision failed (%s: %s); falling back to %s",
-                    type(exc).__name__,
-                    str(exc)[:300],
-                    getattr(self.fallback, "describe", lambda: "fallback")(),
-                )
-                return self.fallback.decide(
-                    hero,
-                    board,
-                    opponents,
-                    call_amount,
-                    pot=pot,
-                    can_raise=can_raise,
-                    raise_is_allin=raise_is_allin,
-                    after_ratio=after_ratio,
-                    position=position,
-                    effective_stack=effective_stack,
-                    my_stack=my_stack,
-                    live_players=live_players,
-                    table=table,
-                )
             raise AIDecisionError(str(exc)) from exc
 
     # ------------------------------------------------------------ request state
@@ -218,8 +197,6 @@ class AIDecisionAdvisor:
         pot_val = float(pot) if pot is not None and pot > 0 else None
         big_blind_raw = table.get("big_blind")
         big_blind = float(big_blind_raw) if big_blind_raw is not None else None
-        pot_odds = self._pot_odds(call, pot_val, big_blind)
-        share = 1.0 / (opponents + 1)
         board_cards = [self._card_text(c) for c in board]
         street = {0: "preflop", 3: "flop", 4: "turn", 5: "river"}.get(
             len(board_cards), "unknown"
@@ -236,7 +213,7 @@ class AIDecisionAdvisor:
         if effective_stack is not None and pot_val is not None and pot_val > 0:
             spr = float(effective_stack) / pot_val
 
-        state: Dict[str, Any] = {
+        return {
             "hand_number": table.get("hand_number"),
             "hero": {
                 "cards": [self._card_text(c) for c in hero],
@@ -246,8 +223,8 @@ class AIDecisionAdvisor:
             "street": street,
             "pot": pot_val,
             "call_amount": call if call_amount is not None else None,
-            "pot_odds": pot_odds,
-            "share": share,
+            "pot_odds": self._pot_odds(call, pot_val, big_blind),
+            "share": 1.0 / (opponents + 1),
             "opponents": opponents,
             "live_players": int(live_players) if live_players is not None else None,
             "can_raise": bool(can_raise),
@@ -264,7 +241,6 @@ class AIDecisionAdvisor:
             "call_kind": table.get("call_kind"),
             "call_is_allin": table.get("call_is_allin"),
         }
-        return state
 
     # --------------------------------------------------------------- HTTP client
     def _call_api(self, system_prompt: str, state: Dict[str, Any]) -> str:
@@ -274,7 +250,7 @@ class AIDecisionAdvisor:
                 "role": "user",
                 "content": "STATE:\n"
                 + json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                + "\n\nReturn only the JSON object now.",
+                + "\n\nReturn only the minimal JSON object now.",
             },
         ]
         payload = {
@@ -292,7 +268,7 @@ class AIDecisionAdvisor:
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "sohoo/0.2",
+                "User-Agent": "sohoo/0.3",
             },
             method="POST",
         )
@@ -308,12 +284,16 @@ class AIDecisionAdvisor:
                 pass
             raise AIDecisionError(f"HTTP {exc.code}: {body}") from exc
         except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
-            raise AIDecisionError(f"request failed after {time.monotonic() - started:.2f}s: {exc}") from exc
+            raise AIDecisionError(
+                f"request failed after {time.monotonic() - started:.2f}s: {exc}"
+            ) from exc
         elapsed = time.monotonic() - started
         try:
             response_obj = json.loads(raw)
         except ValueError as exc:
-            raise AIDecisionError(f"API returned non-JSON response (limit 200): {raw[:200]!r}") from exc
+            raise AIDecisionError(
+                f"API returned non-JSON response (limit 200): {raw[:200]!r}"
+            ) from exc
         if not isinstance(response_obj, dict):
             raise AIDecisionError("API response is not a JSON object")
         if response_obj.get("error"):
@@ -334,9 +314,7 @@ class AIDecisionAdvisor:
             finish = choice.get("finish_reason")
             raise AIDecisionError(f"API response has empty content (finish_reason={finish})")
         usage = response_obj.get("usage")
-        LOG.debug(
-            "AI response in %.2fs%s", elapsed, f" usage={usage}" if usage else ""
-        )
+        LOG.debug("AI response in %.2fs%s", elapsed, f" usage={usage}" if usage else "")
         return content
 
     # --------------------------------------------------------------- parse/validate
@@ -415,48 +393,11 @@ class AIDecisionAdvisor:
             raise AIDecisionError(f"AI returned invalid raise preset: {value!r}")
         return normalized
 
-    @staticmethod
-    def _probability(value: Any) -> Optional[float]:
-        if isinstance(value, bool):
-            return None
-        try:
-            if isinstance(value, str):
-                text = value.strip()
-                if text.endswith("%"):
-                    number = float(text[:-1]) / 100.0
-                else:
-                    number = float(text)
-            else:
-                number = float(value)
-        except (TypeError, ValueError):
-            return None
-        if 1.0 < number <= 100.0:
-            number /= 100.0
-        if 0.0 <= number <= 1.0:
-            return number
-        return None
-
-    def _fallback_equity(
-        self, hero: Sequence[Any], board: Sequence[Any], opponents: int
-    ) -> Optional[float]:
-        equity_fn = getattr(self.fallback, "equity", None)
-        if not callable(equity_fn):
-            return None
-        try:
-            return float(equity_fn(hero, board, opponents))
-        except Exception:
-            return None
-
-    def _parse_decision(
-        self,
-        content: str,
-        state: Dict[str, Any],
-        hero: Optional[Sequence[Any]] = None,
-        board: Optional[Sequence[Any]] = None,
-    ) -> Decision:
+    def _parse_decision(self, content: str, state: Dict[str, Any]) -> Decision:
         obj = self._extract_json(content)
         action = self._normalize_action(obj.get("action"))
         can_raise = bool(state.get("can_raise"))
+        available = set(state.get("available_actions") or [])
         preset = None
         if action == "raise":
             preset = self._normalize_preset(obj.get("preset"))
@@ -464,24 +405,6 @@ class AIDecisionAdvisor:
                 raise AIDecisionError("AI chose raise without a preset")
             if not can_raise:
                 raise AIDecisionError("AI chose raise while can_raise is false")
-        equity = self._probability(obj.get("equity"))
-        if equity is None:
-            equity = self._fallback_equity(
-                hero, board, int(state.get("opponents") or 1)
-            )
-        if equity is None:
-            equity = 0.0
-        reason_raw = obj.get("reason")
-        reason = str(reason_raw).strip() if reason_raw is not None else ""
-        reason = " ".join(reason.split()) or "AI GTO decision"
-        if len(reason) > 600:
-            reason = reason[:597] + "..."
-        return Decision(
-            action=action,
-            preset=preset,
-            equity=float(equity),
-            share=float(state.get("share") or 0.0),
-            pot_odds=state.get("pot_odds"),
-            reason=reason,
-            opponents=int(state.get("opponents") or 1),
-        )
+        elif action == "check_call" and available and not ({"check", "call"} & available):
+            raise AIDecisionError("AI chose check_call but neither check nor call is available")
+        return Decision(action, preset, "")

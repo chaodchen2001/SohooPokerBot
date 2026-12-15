@@ -1,0 +1,271 @@
+from __future__ import annotations
+
+import csv
+import os
+import tempfile
+import unittest
+
+from sohoo.cards import Card
+from sohoo.history import HandHistory, normalize_action
+from sohoo.positions import HERO_SEAT, SeatState, TablePositions
+
+
+def make_positions(hero_stack=2_000_000.0, stacks=None):
+    posmap = {"TL": "UTG", "TR": "HJ", "R": "CO", "BR": "BTN", "BL": "SB", "L": "BB"}
+    stacks = stacks or {}
+    seats = {}
+    for seat, position in posmap.items():
+        seats[seat] = SeatState(
+            seat=seat,
+            occupied=True,
+            stack=float(stacks.get(seat, hero_stack)),
+            position=position,
+            is_hero=(seat == HERO_SEAT),
+        )
+    return TablePositions(
+        seats=seats,
+        dealer_seat="BR",
+        sb_seat="BL",
+        bb_seat="L",
+        my_position="SB",
+        preflop_order=["TL", "TR", "R", "BR", "BL", "L"],
+        postflop_order=["BL", "L", "TL", "TR", "R", "BR"],
+        live_players=6,
+        live_opponents=5,
+    )
+
+
+class HistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _new_history(self, stem="h"):
+        return HandHistory(self.dir, stem)
+
+    def test_normalize_action(self):
+        self.assertEqual(normalize_action("加注"), "raise")
+        self.assertEqual(normalize_action("跟注"), "call")
+        self.assertEqual(normalize_action("過牌"), "check")
+        self.assertEqual(normalize_action("棄牌"), "fold")
+        self.assertEqual(normalize_action("ALL IN"), "allin")
+        self.assertIsNone(normalize_action("小盲"))
+
+    def test_full_action_order_amounts_and_files(self):
+        hh = self._new_history("full")
+        positions = make_positions()
+        hh.start_hand(
+            1,
+            [Card("A", "s"), Card("K", "s")],
+            [],
+            positions,
+            buy_in=2_400_000,
+            big_blind=20_000,
+        )
+        # UTG raises; the stack label updates one frame later (pending update).
+        hh.observe(1, [], {"TL": "加注"}, {"TL": 2_000_000}, 90_000, positions)
+        hh.observe(1, [], {"TL": "加注"}, {"TL": 1_940_000}, 90_000, positions)
+        hh.observe(
+            1,
+            [],
+            {"TL": "加注", "TR": "跟注"},
+            {"TL": 1_940_000, "TR": 1_940_000},
+            150_000,
+            positions,
+        )
+        hh.observe(
+            1,
+            [],
+            {
+                "TL": "加注",
+                "TR": "跟注",
+                "R": "棄牌",
+                "BR": "棄牌",
+                "BL": "棄牌",
+                "L": "跟注",
+            },
+            {
+                "TL": 1_940_000,
+                "TR": 1_940_000,
+                "R": 2_000_000,
+                "BR": 2_000_000,
+                "BL": 1_990_000,
+                "L": 1_960_000,
+            },
+            150_000,
+            positions,
+        )
+        board = [Card("2", "h"), Card("7", "d"), Card("J", "c")]
+        hh.observe(1, board, {}, {"TL": 1_940_000, "TR": 1_940_000, "L": 1_960_000}, 150_000, positions)
+        hh.observe(1, board, {"L": "過牌", "TL": "過牌"}, {"L": 1_960_000, "TL": 1_940_000}, 150_000, positions)
+        # Final stack claim (waiting-screen observation) and completion.
+        hh.observe(
+            1,
+            board,
+            {"L": "過牌", "TL": "過牌"},
+            {
+                "TL": 1_940_000,
+                "TR": 1_940_000,
+                "R": 2_000_000,
+                "BR": 2_000_000,
+                "BL": 1_990_000,
+                "L": 1_960_000,
+            },
+            150_000,
+            positions,
+        )
+        hh.end_hand(board=board, positions=positions)
+        hh.close()
+
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "full_hands.csv")))
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "full_actions.csv")))
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "full.md")))
+        with open(os.path.join(self.dir, "full_actions.csv"), encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual(
+            [r["action"] for r in rows],
+            ["raise", "call", "fold", "fold", "fold", "call", "check", "check"],
+        )
+        self.assertEqual([r["seat"] for r in rows[:6]], ["TL", "TR", "R", "BR", "BL", "L"])
+        self.assertEqual(rows[0]["amount"], "60000")
+        self.assertEqual(rows[1]["amount"], "60000")
+        self.assertEqual(rows[5]["amount"], "40000")
+        self.assertEqual(rows[6]["street"], "flop")
+        self.assertEqual(rows[6]["board"], "2h 7d Jc")
+        self.assertEqual(rows[4]["is_hero"], "1")
+        with open(os.path.join(self.dir, "full_hands.csv"), encoding="utf-8") as fh:
+            hands = list(csv.DictReader(fh))
+        self.assertEqual(len(hands), 1)
+        self.assertEqual(hands[0]["hand"], "1")
+        self.assertEqual(hands[0]["hero_position"], "SB")
+        self.assertEqual(hands[0]["buy_in"], "2400000")
+        self.assertEqual(hands[0]["action_count"], "8")
+
+    def test_same_label_stack_change_is_not_a_new_action(self):
+        # The seat label can stay identical for a delayed stack update.  We
+        # choose to absorb the change into the previous action instead of
+        # emitting a possibly false second call/raise.
+        hh = self._new_history("no_repeat")
+        positions = make_positions()
+        hh.start_hand(1, [Card("A", "s"), Card("K", "s")], [], positions, big_blind=20_000)
+        hh.observe(1, [], {"TL": "加注"}, {"TL": 1_940_000}, 90_000, positions)
+        hh.observe(1, [], {"TL": "加注", "TR": "跟注"}, {"TL": 1_940_000, "TR": 1_940_000}, 150_000, positions)
+        hh.observe(1, [], {"TL": "加注", "TR": "跟注"}, {"TL": 1_880_000, "TR": 1_940_000}, 210_000, positions)
+        actions = hh._current.actions
+        self.assertEqual([a.action for a in actions], ["raise", "call"])
+        self.assertEqual(actions[0].amount, 120_000)
+        hh.close()
+
+    def test_stack_update_without_other_action_does_not_create_duplicate(self):
+        hh = self._new_history("pending")
+        positions = make_positions()
+        hh.start_hand(1, [Card("A", "s"), Card("K", "s")], [], positions, big_blind=20_000)
+        hh.observe(1, [], {"TL": "加注"}, {"TL": 2_000_000}, 90_000, positions)
+        self.assertEqual(len(hh._current.actions), 1)
+        self.assertIsNone(hh._current.actions[0].amount)
+        hh.observe(1, [], {"TL": "加注"}, {"TL": 1_940_000}, 90_000, positions)
+        self.assertEqual(len(hh._current.actions), 1)
+        self.assertEqual(hh._current.actions[0].amount, 60_000)
+        hh.close()
+
+    def test_hero_bankroll_from_waiting_observation(self):
+        hh = self._new_history("bankroll")
+        positions = make_positions(hero_stack=2_000_000)
+        hh.start_hand(1, [Card("A", "s"), Card("K", "s")], [], positions, buy_in=2_400_000, big_blind=20_000)
+        hh.observe(1, [], {}, {"BL": 2_000_000}, 0, positions)
+        hh.observe(1, [], {}, {"BL": 2_300_000}, 0, positions)
+        hh.end_hand(board=[], positions=positions)
+        hh.close()
+        with open(os.path.join(self.dir, "bankroll_hands.csv"), encoding="utf-8") as fh:
+            row = next(csv.DictReader(fh))
+        self.assertEqual(row["hero_stack_start"], "2000000")
+        self.assertEqual(row["hero_stack_end"], "2300000")
+        self.assertEqual(row["hero_net"], "300000")
+        self.assertEqual(row["hero_result"], "win")
+        self.assertEqual(row["cumulative_net"], "300000")
+
+    def test_parse_buyin_range(self):
+        from sohoo.ocr import TextItem
+        from sohoo.screen import parse_buyin_range
+
+        items = [
+            TextItem("盲注", 0.99, 400, 100, 500, 130),
+            TextItem("500K/1M", 0.99, 420, 150, 550, 190),
+            TextItem("最小/最大 買入", 0.99, 760, 100, 980, 130),
+            TextItem("30M/120M", 0.99, 760, 150, 900, 190),
+            TextItem("6.27M/15.67M", 0.99, 600, 190, 800, 230),
+        ]
+        self.assertEqual(parse_buyin_range(items, 1324, 688), (30_000_000.0, 120_000_000.0, "30M/120M"))
+        # A transient game/waiting screen can contain "盲注 10K/20K"; that is
+        # not a buy-in range and must not overwrite the table's buy-in.
+        transient = [
+            TextItem("盲注", 0.40, 400, 100, 500, 130),
+            TextItem("10K/20K", 0.40, 420, 150, 550, 190),
+        ]
+        self.assertIsNone(parse_buyin_range(transient, 1324, 688))
+
+    def test_allin_player_is_not_recorded_again_on_later_street(self):
+        hh = self._new_history("allin")
+        positions = make_positions()
+        hh.start_hand(1, [Card("A", "s"), Card("K", "s")], [], positions, big_blind=20_000)
+        hh.observe(1, [], {"BR": "ALLIN"}, {"BR": 0}, 100_000, positions)
+        board = [Card("2", "h"), Card("7", "d"), Card("J", "c")]
+        hh.observe(1, board, {}, {"BR": 0}, 100_000, positions)
+        hh.observe(1, board, {"BR": "ALLIN"}, {"BR": 0}, 100_000, positions)
+        self.assertEqual(
+            [a.action for a in hh._current.actions if a.seat == "BR"], ["allin"]
+        )
+        hh.close()
+
+    def test_final_pot_is_not_overwritten_with_none(self):
+        hh = self._new_history("pot")
+        positions = make_positions()
+        hh.start_hand(1, [Card("A", "s"), Card("K", "s")], [], positions, big_blind=20_000)
+        hh.observe(1, [], {}, {}, 4_400_000, positions)
+        hh.observe(1, [], {}, {}, None, positions)
+        self.assertEqual(hh._current.final_pot, 4_400_000)
+        hh.close()
+
+
+class SwitchConditionTests(unittest.TestCase):
+    def _bot(self, hero_stack, buyin, hand_count, interval, last_switch, goal=100):
+        from sohoo.bot import Bot
+
+        class FakeHistory:
+            def last_hero_stack(self):
+                return hero_stack
+
+        bot = Bot.__new__(Bot)
+        bot.exiting = False
+        bot.ui_goal = None
+        bot.hand_count = hand_count
+        bot.goal_hands = goal
+        bot.last_switch_hand = last_switch
+        bot.switch_interval = interval
+        bot.buyin_amount = buyin
+        bot.switch_buyin_multiple = 2.0
+        bot.history = FakeHistory()
+        return bot
+
+    def test_requires_interval_and_low_stack(self):
+        bot = self._bot(4_000_000, 2_400_000, 40, 30, 0)
+        self.assertTrue(bot._should_switch_tables())
+        bot.switch_interval = 41
+        self.assertFalse(bot._should_switch_tables())
+        bot.switch_interval = 30
+        bot.buyin_amount = 2_400_000
+        bot.history.last_hero_stack = lambda: 5_000_000
+        self.assertFalse(bot._should_switch_tables())
+
+    def test_does_not_switch_at_goal_or_without_buyin(self):
+        bot = self._bot(4_000_000, 2_400_000, 100, 30, 0, goal=100)
+        self.assertFalse(bot._should_switch_tables())
+        bot = self._bot(4_000_000, None, 40, 30, 0)
+        self.assertFalse(bot._should_switch_tables())
+
+
+if __name__ == "__main__":
+    unittest.main()
