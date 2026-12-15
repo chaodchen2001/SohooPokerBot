@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sohoo"
-version = "0.1.0"
+version = "0.2.0"
 description = "Stability-test automation for the iPhone game 竞技联盟德州扑克"
 requires-python = ">=3.9"
 dependencies = [
@@ -24,4 +24,4 @@ sohoo = "sohoo.cli:main"
 include = ["sohoo*"]
 
 [tool.setuptools.package-data]
-sohoo = ["templates/*.npz", "templates/*.png"]
+sohoo = ["templates/*.npz", "templates/*.png", "prompts/*.md"]

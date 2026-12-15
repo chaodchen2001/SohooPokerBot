@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import random
 import time
-from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -24,17 +23,7 @@ except Exception as exc:  # pragma: no cover
     ) from exc
 
 from .cards import Card
-
-
-@dataclass
-class Decision:
-    action: str  # fold | check_call | raise
-    preset: Optional[str]  # 1/2底池 | 全底池 | 2倍底池 | ALL IN
-    equity: float
-    share: float
-    pot_odds: Optional[float]
-    reason: str
-    opponents: int
+from .decision import Decision
 
 
 AGGRESSION_PROFILES = {
@@ -180,6 +169,9 @@ class OpenSpielAdvisor:
             self._cache[key] = value
         return value
 
+    def describe(self) -> str:
+        return f"open_spiel(aggression={self.aggression})"
+
     # --------------------------------------------------------------- decision
     def decide(
         self,
@@ -195,6 +187,7 @@ class OpenSpielAdvisor:
         effective_stack: Optional[float] = None,
         my_stack: Optional[float] = None,
         live_players: Optional[int] = None,
+        table: Optional[Dict[str, object]] = None,
     ) -> Decision:
         opponents = max(1, min(5, int(opponents)))
         equity = self.equity(hero, board, opponents)

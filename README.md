@@ -10,7 +10,8 @@
 
 ## 技术栈
 - 开发语言：python3
-- 核心决策库：OpenSpiel
+- 核心决策库：OpenSpiel（v0.1/v0.2 可选）
+- AI决策（v0.2 可选）：DeepSeek Chat Completions API（OpenAI 兼容）
 - 图片识别/牌面分析: Apple Vision + OpenCV
 - 自动点击：随意
 - 自动点击离散程度/空间熵增：NumPy、SciPy
@@ -35,9 +36,34 @@ sohoo -l 20k -h 10 -a normal
 #   --no-entropy   关闭随机空闲点击
 #   --seed N       固定随机种子（复现测试用）
 #   --max-minutes  总超时保护
+
+# v0.2 新增（AI 决策为可选模式；默认决策系统仍是 OpenSpiel）
+#   --decision open_spiel | ai       默认 open_spiel；设为 ai 使用 DeepSeek
+#   --ai-api-key-env NAME            API key 所在环境变量，默认 MY_DS_APIKEY
+#   --ai-model NAME                  AI 模型，默认 deepseek-chat
+#   --ai-base-url URL                OpenAI 兼容接口地址，默认 https://api.deepseek.com
+#   --ai-prompt FILE                 可编辑的系统提示词文件
+#   --ai-timeout / --ai-temperature / --ai-max-tokens / --ai-cache-seconds
+#   --no-ai-fallback                 AI 失败时不回退 OpenSpiel
 ```
 
 脚本从**大厅**启动，自动选择牌桌、调整为 10K/20K 并坐下；打满指定手数后通过菜单返回大厅。
+
+### v0.2 使用 AI 决策
+
+```shell
+export MY_DS_APIKEY="你的 DeepSeek API Key"
+sohoo -l 20k -h 10 --decision ai
+# 可选：--ai-model deepseek-reasoner
+#       --ai-prompt /path/to/custom_gto_prompt.md
+#       --no-ai-fallback
+```
+
+- 默认决策系统仍是 `open_spiel`；**加 `--decision ai` 才切换到 AI**。
+- AI 模式默认调用 DeepSeek API；模型为 `deepseek-chat`，接口为 `https://api.deepseek.com`，API key 默认读取 `MY_DS_APIKEY`。
+- 可用 `--ai-base-url`/`--ai-model`/`--ai-api-key-env` 改接其他 OpenAI 兼容服务。
+- 系统提示词默认位于 `sohoo/prompts/gto_system_prompt.md`，可直接编辑，无需改代码；也可用 `--ai-prompt` 指定另一个文件。程序每次决策都会重新读取提示词和牌局状态。
+- AI 决策失败（超时、网络、非法 JSON 等）时默认回退到 OpenSpiel（`--no-ai-fallback` 可关闭）；相同状态在 `--ai-cache-seconds`（默认 8 秒）内复用 AI 结果，避免重复请求导致超时。
 
 ## 游戏界面参考图
 ./temp/tap_palyer.png           点击[其他玩家]头像时
@@ -96,3 +122,17 @@ sohoo -l 60k -h 100 -a tight
 
 ### v0.2
 我认为OpenSpiel策略过于鱼了；我打算把决策系统换成 AI决策；OpenSpiel可以保留，新增一个命令行参数可以让我把决策系统切换到ai决策；把ai决策和OpenSpiel决策模块化，默认使用DeepSeek的API接口，然后我将在环境变量中定义APIkey，唯一注意的点可能是在提示词中和AI约定好输入输出格式，因为当前的策略是按照OpenSpiel的输出格式设计的，那这一块尽量不要改，让AI的决策输出跟OpenSpiel一样就行了，然后让AI尽量按照GTO的打法进行决策，给AI的系统提示词设置为项目路径下的文件，我可以不用改代码就能对AI的策略做出调整；此次开发任务暂没有真机测试环节，所以镜像中没有正在使用的iPhone；代码开发完成后告诉我即可；另外开发之前使用git工具对当前版本做一下本地的commit；以便将来随时可以回滚到当前v0.1版本；
+
+#### v0.2 实现说明
+- **模块化**：`decision.py` 定义统一 `Decision` 数据结构与 `DecisionEngine` 接口；`advisor.py` 保留 OpenSpiel 实现；`ai_advisor.py` 是 DeepSeek/OpenAI 兼容的 AI 实现；`engines.py` 负责按 `--decision` 装配两个引擎。自动化层只依赖统一的 `Decision` 输出，不需要关心后端。
+- **AI 输入**：除了 hero/公共牌、底池、跟注额、位置、SPR、后手、对手数，还传入当前街每位玩家的座位/位置/后手/是否弃牌/最近动作标签，以及 `available_actions`、`allowed_presets`、`call_kind` 等。这样 AI 能看到所有玩家的后手和实际可选项。
+- **AI 输出格式**：与 OpenSpiel 完全一致：`{"action":"fold|check_call|raise","preset":"1/2底池|全底池|2倍底池|ALL IN|null","equity":0-1,"share":...,"pot_odds":...,"reason":"...","opponents":N}`。`action`/`preset` 会严格校验；`raise` 但 `can_raise=false` 或 preset 非法会触发回退。缺失的 equity 会尝试用 OpenSpiel 估计值补齐，share/pot_odds 会按实际状态规范化。
+- **GTO 提示词**：默认提示词要求按 6-max GTO 范围、位置、SPR、底池赔率、牌面结构、阻断牌和多人底池调整行动；输出单一动作（混合节点选择最高频动作），优先使用游戏提供的自定义下注尺度。提示词可直接修改。
+- **超时/回退**：AI 请求默认 4.5 秒超时；失败、非法输出等会按配置回退 OpenSpiel。缺少 API key 时启动阶段直接报错退出，不会静默使用 OpenSpiel。若没有可读的行动标签（结算/全下动画），自动层仍不会盲目点击；自己的后手全下后跳过本手后续动作条。
+- **默认值**：默认决策系统仍为 OpenSpiel；AI 模式默认 DeepSeek：`--ai-model deepseek-chat`、`--ai-base-url https://api.deepseek.com`、`--ai-api-key-env MY_DS_APIKEY`，提示词文件为 `sohoo/prompts/gto_system_prompt.md`。
+- **测试**：本次按需求没有做真机/iPhone 镜像测试；完成了离线单元测试：
+  ```shell
+  python3 -m unittest discover -s tests -v
+  ```
+  覆盖 AI 请求/解析/缓存/回退、CLI 参数/缺少 key、引擎工厂、牌桌上下文（所有后手与可用动作）以及 OpenSpiel 的 `table` 兼容。另使用 `MY_DS_APIKEY` 实测了 DeepSeek Chat API 连接和 JSON 输出格式（测试未操作 iPhone）。
+- **回滚点**：开发前已对 v0.1 代码做本地提交 `98947ef`（tag `v0.1-baseline`）。

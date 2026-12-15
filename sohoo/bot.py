@@ -12,11 +12,13 @@ from typing import List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from .advisor import Decision, OpenSpielAdvisor
+from .ai_advisor import AIConfig
 from .cards import Card, CardRecognizer
+from .decision import Decision, DecisionEngine, PRESETS
+from .engines import build_decision_engine
 from .mirror import Mirror
 from .ocr import OCR, TextItem, compact, joined_text, parse_amount_text
-from .positions import TablePositions, read_table_positions
+from .positions import SEAT_ORDER, TablePositions, read_table_positions
 from .screen import (
     action_bar_is_active,
     STATE_BACK,
@@ -97,6 +99,9 @@ class Bot:
         seed: Optional[int] = None,
         max_minutes: float = 30.0,
         aggression: str = "normal",
+        decision_system: str = "open_spiel",
+        ai_config: Optional[AIConfig] = None,
+        ai_fallback: bool = True,
     ):
         self.level_bb = int(level_bb)
         self.goal_hands = int(hands)
@@ -110,7 +115,14 @@ class Bot:
         self.ocr = OCR()
         self.cards = CardRecognizer()
         self.aggression = aggression
-        self.advisor = OpenSpielAdvisor(self.level_bb, aggression=aggression)
+        self.decision_system = decision_system
+        self.advisor: DecisionEngine = build_decision_engine(
+            decision_system,
+            self.level_bb,
+            aggression=aggression,
+            ai_config=ai_config,
+            ai_fallback=ai_fallback,
+        )
         self.clicker = SpatialClicker(seed=seed)
         self.social = SocialManager(enabled=social, seed=seed)
         self.entropy_enabled = entropy
@@ -329,13 +341,14 @@ class Bot:
     def run(self) -> bool:
         self._log(
             logging.INFO,
-            "sohoo starting: level=%s (big blind %s), hands=%d, social=%s, entropy=%s, aggression=%s",
+            "sohoo starting: level=%s (big blind %s), hands=%d, social=%s, entropy=%s, aggression=%s, decision=%s",
             self.level_bb,
             self.level_bb,
             self.goal_hands,
             self.social_enabled,
             self.entropy_enabled,
             self.aggression,
+            self.advisor.describe(),
         )
         started = time.monotonic()
         while not self.done:
@@ -673,6 +686,41 @@ class Bot:
         amt = None if bar.call_amount is None else round(float(bar.call_amount), 2)
         return (bar.call_kind, amt, bar.raise_is_allin, bar.raise_btn is not None, bar.fold is not None)
 
+    def _decision_table(self, positions: TablePositions, bar: ActionBar) -> dict:
+        """Serializable table context for the AI decision engine."""
+        players = []
+        for seat in SEAT_ORDER:
+            st = positions.seats.get(seat)
+            if st is None or not st.occupied:
+                continue
+            players.append(
+                {
+                    "seat": seat,
+                    "position": st.position,
+                    "stack": st.stack,
+                    "folded": bool(st.folded),
+                    "is_hero": bool(st.is_hero),
+                    "last_action": st.label or None,
+                }
+            )
+        available = []
+        if bar.fold is not None:
+            available.append("fold")
+        if bar.call is not None:
+            available.append("check" if bar.call_kind == "check" else "call")
+        if bar.raise_btn is not None:
+            available.append("raise")
+        return {
+            "hand_number": self.hand_count,
+            "big_blind": self.level_bb,
+            "players": players,
+            "available_actions": available,
+            "allowed_presets": list(PRESETS),
+            "call_kind": bar.call_kind,
+            "call_is_allin": bar.call_kind == "call_allin",
+            "dealer_seat": positions.dealer_seat,
+        }
+
     def _handle_my_turn(self, bar: ActionBar, items, frame, width, height, now):
         sig = self._bar_sig(bar)
         if not self.bar_visible:
@@ -799,6 +847,7 @@ class Bot:
                 effective_stack=positions.effective_stack,
                 my_stack=my_stack,
                 live_players=live_players,
+                table=self._decision_table(positions, bar),
             )
         except Exception:
             LOG.exception("advisor failed; folding/checking for safety")

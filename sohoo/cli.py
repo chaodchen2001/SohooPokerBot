@@ -16,6 +16,13 @@ import os
 import sys
 import time
 
+from .ai_advisor import (
+    AIConfig,
+    DEFAULT_API_KEY_ENV,
+    DEFAULT_BASE_URL,
+    DEFAULT_MODEL,
+    DEFAULT_PROMPT_PATH,
+)
 from .bot import Bot
 from .ocr import parse_amount_text
 
@@ -40,7 +47,62 @@ def build_parser() -> argparse.ArgumentParser:
         "--aggression",
         choices=["tight", "normal", "loose"],
         default="normal",
-        help="strategy tightness: tight=保守, normal=正常, loose=激进 (default: normal)",
+        help="OpenSpiel strategy tightness: tight=保守, normal=正常, loose=激进 (default: normal)",
+    )
+    parser.add_argument(
+        "--decision",
+        choices=["open_spiel", "ai"],
+        default="open_spiel",
+        help="decision backend: open_spiel (default) or ai (DeepSeek/OpenAI-compatible API; requires API key env)",
+    )
+    parser.add_argument(
+        "--ai-model",
+        default=DEFAULT_MODEL,
+        help=f"AI model name (default: {DEFAULT_MODEL})",
+    )
+    parser.add_argument(
+        "--ai-base-url",
+        default=DEFAULT_BASE_URL,
+        help=f"OpenAI-compatible API base URL (default: {DEFAULT_BASE_URL})",
+    )
+    parser.add_argument(
+        "--ai-api-key-env",
+        default=DEFAULT_API_KEY_ENV,
+        help=f"environment variable holding the API key (default: {DEFAULT_API_KEY_ENV})",
+    )
+    parser.add_argument(
+        "--ai-prompt",
+        default=None,
+        help=f"editable AI system prompt file (default: {DEFAULT_PROMPT_PATH})",
+    )
+    parser.add_argument(
+        "--ai-timeout",
+        type=float,
+        default=4.5,
+        help="AI HTTP timeout in seconds (default: 4.5)",
+    )
+    parser.add_argument(
+        "--ai-temperature",
+        type=float,
+        default=0.2,
+        help="AI sampling temperature (default: 0.2)",
+    )
+    parser.add_argument(
+        "--ai-max-tokens",
+        type=int,
+        default=400,
+        help="AI maximum output tokens (default: 400)",
+    )
+    parser.add_argument(
+        "--ai-cache-seconds",
+        type=float,
+        default=8.0,
+        help="reuse an identical AI state for this many seconds (0 disables; default: 8)",
+    )
+    parser.add_argument(
+        "--no-ai-fallback",
+        action="store_true",
+        help="do not fall back to OpenSpiel when an AI decision fails",
     )
     return parser
 
@@ -93,6 +155,37 @@ def main(argv=None) -> int:
     debug_dir = None
     if args.debug:
         debug_dir = os.path.join(os.getcwd(), "logs", "debug_" + time.strftime("%Y%m%d_%H%M%S"))
+    ai_config = None
+    if args.decision == "ai":
+        if args.ai_timeout <= 0:
+            print("error: --ai-timeout must be positive", file=sys.stderr)
+            return 2
+        if args.ai_max_tokens <= 0:
+            print("error: --ai-max-tokens must be positive", file=sys.stderr)
+            return 2
+        if args.ai_cache_seconds < 0:
+            print("error: --ai-cache-seconds must be non-negative", file=sys.stderr)
+            return 2
+        if not os.environ.get(args.ai_api_key_env, "").strip():
+            print(
+                f"error: --decision ai requires the API key in environment variable {args.ai_api_key_env}",
+                file=sys.stderr,
+            )
+            return 2
+        prompt_path = args.ai_prompt or DEFAULT_PROMPT_PATH
+        if not os.path.isfile(prompt_path):
+            print(f"error: AI system prompt file not found: {prompt_path}", file=sys.stderr)
+            return 2
+        ai_config = AIConfig(
+            api_key_env=args.ai_api_key_env,
+            base_url=args.ai_base_url,
+            model=args.ai_model,
+            prompt_path=prompt_path,
+            timeout=args.ai_timeout,
+            temperature=args.ai_temperature,
+            max_tokens=args.ai_max_tokens,
+            cache_seconds=args.ai_cache_seconds,
+        )
     bot = Bot(
         level_bb=level_bb,
         hands=args.hands,
@@ -104,6 +197,9 @@ def main(argv=None) -> int:
         seed=args.seed,
         max_minutes=args.max_minutes,
         aggression=args.aggression,
+        decision_system=args.decision,
+        ai_config=ai_config,
+        ai_fallback=not args.no_ai_fallback,
     )
     ok = False
     try:
