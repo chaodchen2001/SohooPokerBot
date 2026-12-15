@@ -271,7 +271,7 @@ def parse_bet_panel(items: Sequence[TextItem], width: int, height: int, frame=No
     # Maximum all-in amount displayed at the top of the slider (right side).
     others = []
     for it in items:
-        if it.cx > 0.86 * width and 0.15 * height < it.cy < 0.36 * height:
+        if it.cx > 0.84 * width and 0.15 * height < it.cy < 0.36 * height:
             v = amount_only(it.text)
             if v is not None:
                 others.append(v)

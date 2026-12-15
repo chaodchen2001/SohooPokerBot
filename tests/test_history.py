@@ -187,6 +187,34 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(row["hero_result"], "win")
         self.assertEqual(row["cumulative_net"], "300000")
 
+    def test_current_seat_state_tracks_folds_labels_and_stacks(self):
+        hh = self._new_history("state")
+        positions = make_positions()
+        hh.start_hand(1, [Card("A", "s"), Card("K", "s")], [], positions, big_blind=20_000)
+        hh.observe(
+            1,
+            [],
+            {"BR": "棄牌", "TL": "棄牌"},
+            {"BR": 1_900_000, "TL": 1_800_000, "BL": 1_700_000},
+            0,
+            positions,
+        )
+        state = hh.current_seat_state()
+        self.assertTrue(state["BR"]["folded"])
+        self.assertEqual(state["BR"]["last_action"], "棄牌")
+        self.assertEqual(state["TL"]["last_action"], "棄牌")
+        self.assertEqual(state["BL"]["stack"], 1_700_000)
+        hh.close()
+
+    def test_history_keeps_latest_stack_when_lightweight_ocr_misses(self):
+        hh = self._new_history("stack")
+        positions = make_positions()
+        hh.start_hand(1, [Card("A", "s"), Card("K", "s")], [], positions, big_blind=20_000)
+        hh.observe(1, [], {}, {"BL": 1_500_000}, 0, positions)
+        hh.observe(1, [], {}, {}, 0, positions)
+        self.assertEqual(hh._obs["BL"].stack, 1_500_000)
+        hh.close()
+
     def test_parse_buyin_range(self):
         from sohoo.ocr import TextItem
         from sohoo.screen import parse_buyin_range

@@ -99,6 +99,19 @@ class IntegrationTests(unittest.TestCase):
 
         self.assertEqual(classify(lobby_items, 1324, 688), STATE_LOBBY)
 
+    def test_parse_bet_panel_reads_max_amount(self):
+        from sohoo.screen import parse_bet_panel
+
+        items = [
+            TextItem("加注到", 0.99, 1000, 120, 1100, 140),
+            TextItem("1,740,000", 0.99, 1000, 150, 1100, 170),
+            TextItem("7.18M", 0.99, 1120, 190, 1160, 210),
+            TextItem("確認", 0.99, 900, 500, 1000, 530),
+        ]
+        panel = parse_bet_panel(items, 1324, 688, None)
+        self.assertEqual(panel.target_amount, 1_740_000)
+        self.assertEqual(panel.max_amount, 7_180_000)
+
     def test_decision_table_contains_all_players_and_actions(self):
         from sohoo.bot import Bot
 

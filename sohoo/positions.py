@@ -100,6 +100,68 @@ class TablePositions:
     def stacks(self) -> Dict[str, Optional[float]]:
         return {s.seat: s.stack for s in self.seats.values()}
 
+    def refresh_live_state(self, hero_seat: str = HERO_SEAT) -> None:
+        """Recompute derived live counts/orders after folded flags change.
+
+        ``read_table_positions`` computes these from the folds visible in one
+        frame, but folds often happen between our turns.  The bot merges the
+        per-frame history snapshot into a positions object and then calls this
+        so the AI context sees the real number of live opponents and a
+        current-street action order.
+        """
+        live = [
+            seat
+            for seat in SEAT_ORDER
+            if self.seats.get(seat)
+            and self.seats[seat].occupied
+            and not self.seats[seat].folded
+        ]
+        self.live_players = len(live)
+        self.live_opponents = max(0, self.live_players - 1)
+
+        preflop_order: List[str] = []
+        postflop_order: List[str] = []
+        if self.bb_seat:
+            start = SEAT_ORDER[(SEAT_ORDER.index(self.bb_seat) + 1) % len(SEAT_ORDER)]
+            preflop_order = [s for s in _rotate(SEAT_ORDER, start) if s in live]
+        else:
+            preflop_order = [s for s in self.preflop_order if s in live]
+        if self.sb_seat:
+            postflop_order = [s for s in _rotate(SEAT_ORDER, self.sb_seat) if s in live]
+        else:
+            postflop_order = [s for s in self.postflop_order if s in live]
+        self.preflop_order = preflop_order
+        self.postflop_order = postflop_order
+
+        self.late_ratio = None
+        if postflop_order and hero_seat in postflop_order:
+            idx = postflop_order.index(hero_seat)
+            self.late_ratio = idx / max(1, len(postflop_order) - 1)
+        elif postflop_order:
+            self.late_ratio = 0.0
+        self.late_ratio_postflop = self.late_ratio
+
+        self.late_ratio_preflop = None
+        if preflop_order and hero_seat in preflop_order:
+            idx = preflop_order.index(hero_seat)
+            self.late_ratio_preflop = idx / max(1, len(preflop_order) - 1)
+        elif preflop_order:
+            self.late_ratio_preflop = 0.0
+
+        hero = self.seats.get(hero_seat)
+        my_stack = hero.stack if hero is not None else None
+        opp_stacks = [
+            self.seats[s].stack
+            for s in live
+            if s != hero_seat and self.seats[s].stack is not None
+        ]
+        if my_stack is not None and opp_stacks:
+            self.effective_stack = min(my_stack, max(opp_stacks))
+        elif my_stack is not None:
+            self.effective_stack = 0.0
+        else:
+            self.effective_stack = None
+
     def summary(self) -> str:
         parts = []
         for seat in SEAT_ORDER:

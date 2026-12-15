@@ -282,11 +282,15 @@ class HandHistory:
         self._refresh_street_order(positions)
         if self._seq == 0:
             self._capture_initial_stacks()
-        # Current stack for each seat, preferring the lightweight per-frame OCR
-        # and falling back to the high-resolution position parse.
+        # Current stack for each seat, preferring the lightweight per-frame OCR.
+        # If that OCR misses a stack, keep the last stack we observed instead of
+        # falling back to a position parse that may be many frames stale (it is
+        # only refreshed on our turns).
         current_stacks: Dict[str, Optional[float]] = {}
         for seat in self._obs:
             value = stacks.get(seat)
+            if value is None:
+                value = self._obs[seat].stack
             if value is None and positions is not None:
                 st = positions.seats.get(seat)
                 value = st.stack if st is not None else None
@@ -431,6 +435,26 @@ class HandHistory:
             self._hands_file.close()
             self._actions_file.close()
         self._closed = True
+
+    def current_seat_state(self) -> Dict[str, Dict[str, Any]]:
+        """Current per-seat state for the AI/position merge.
+
+        Labels are current-street only (the recorder resets them on each new
+        street), folded flags persist for the whole hand, and stacks are the
+        latest observations.  The AI sees this instead of possibly stale
+        one-frame positions.
+        """
+        if self._current is None:
+            return {}
+        return {
+            seat: {
+                "folded": bool(obs.folded),
+                "allin": bool(obs.allin),
+                "stack": obs.stack,
+                "last_action": obs.raw_label or obs.label or "",
+            }
+            for seat, obs in self._obs.items()
+        }
 
     def last_hero_stack(self) -> Optional[float]:
         """Hero's stack at the end of the most recently completed hand."""

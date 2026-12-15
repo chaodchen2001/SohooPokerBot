@@ -118,6 +118,7 @@ class AIDecisionAdvisor:
             state_json = json.dumps(
                 state, ensure_ascii=False, sort_keys=True, separators=(",", ":")
             )
+            LOG.debug("AI request state: %s", state_json)
             cache_key = hashlib.sha256(
                 (system_prompt + "\0" + state_json).encode("utf-8")
             ).hexdigest()
@@ -130,6 +131,7 @@ class AIDecisionAdvisor:
                     LOG.debug("using cached AI decision")
                     return replace(cached_decision)
             raw_content = self._call_api(system_prompt, state)
+            LOG.debug("AI raw response: %s", raw_content)
             decision = self._parse_decision(raw_content, state)
             if self.config.cache_seconds > 0:
                 self._cache = (cache_key, time.monotonic(), decision)
@@ -268,7 +270,7 @@ class AIDecisionAdvisor:
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "sohoo/0.3.2",
+                "User-Agent": "sohoo/0.3.3",
             },
             method="POST",
         )

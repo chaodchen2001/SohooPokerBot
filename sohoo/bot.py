@@ -19,6 +19,7 @@ from .history import HandHistory
 from .mirror import Mirror
 from .ocr import OCR, TextItem, compact, joined_text
 from .positions import (
+    HERO_SEAT,
     SEAT_ORDER,
     TablePositions,
     read_seat_snapshot,
@@ -827,6 +828,59 @@ class Bot:
             "dealer_seat": positions.dealer_seat,
         }
 
+    def _sync_live_positions(self, positions: TablePositions) -> None:
+        """Apply the per-frame history observations to positions for the AI.
+
+        Positions are only parsed at hand start and on our turns, so folded
+        seats/stacks/current-street action labels can be stale by the time we
+        act.  The history recorder observes every frame; merge its current
+        state so live opponents, hero stack and last actions are accurate.
+        """
+        if not getattr(self, "history", None):
+            return
+        snapshot = self.history.current_seat_state()
+        if not snapshot:
+            return
+        for seat, state in snapshot.items():
+            st = positions.seats.get(seat)
+            if st is None:
+                continue
+            if seat != HERO_SEAT and state.get("folded"):
+                st.folded = True
+            stack = state.get("stack")
+            if stack is not None:
+                st.stack = float(stack)
+            st.label = str(state.get("last_action") or "")
+        positions.refresh_live_state()
+
+    def _clamp_decision(self, decision, bar, call_amount):
+        """Enforce the game's actual buttons and basic dominated-action rules."""
+        if (
+            decision.action == "check_call"
+            and (call_amount is None or call_amount <= 0)
+            and bar.call_kind != "check"
+        ):
+            decision.action = "fold"
+            decision.preset = None
+            decision.reason = (
+                decision.reason + "; " if decision.reason else ""
+            ) + "wanted check but not offered -> fold"
+        if (
+            decision.action == "fold"
+            and bar.call is not None
+            and bar.call_kind == "check"
+        ):
+            self._log(
+                logging.WARNING,
+                "free check available but AI returned fold; overriding to check",
+            )
+            decision.action = "check_call"
+            decision.preset = None
+            decision.reason = (
+                decision.reason + "; " if decision.reason else ""
+            ) + "free check available -> check"
+        return decision
+
     def _strategy_delay_seconds(self, decision, bar, pot, my_stack):
         """Delay before executing an AI decision, scaled by stack at risk.
 
@@ -950,6 +1004,7 @@ class Bot:
             height,
             previous=self.hand_positions,
         )
+        self._sync_live_positions(positions)
         self.hand_positions = positions
         opp = positions.live_opponents
         hero = self.current_hole or self.cards.read_hole(frame)
@@ -1037,16 +1092,9 @@ class Bot:
                 "AI decision failed; safe fallback",
             )
         # The strategy speaks in fold / check-or-call / raise terms.  Clamp it
-        # to the buttons the game actually offers.  A check intention with no
-        # check button (for example facing an all-in) becomes a fold.
-        if (
-            decision.action == "check_call"
-            and (call_amount is None or call_amount <= 0)
-            and bar.call_kind != "check"
-        ):
-            decision.action = "fold"
-            decision.preset = None
-            decision.reason = (decision.reason + "; " if decision.reason else "") + "wanted check but not offered -> fold"
+        # to the buttons the game actually offers and forbid folding when a
+        # check is free.
+        decision = self._clamp_decision(decision, bar, call_amount)
         self._log(
             logging.INFO,
             "DECISION: %s preset=%s%s",
@@ -1236,9 +1284,36 @@ class Bot:
             if target is None:
                 if now - self.bet_preset_click_at < 1.0:
                     return
-                self._log(logging.WARNING, "bet panel target amount missing after choosing %s", self.bet_chosen)
-                self._fallback_from_panel(bar, items, width, height, now, "target missing")
-                return
+                if self.bet_chosen == "ALL IN" and max_amount is not None:
+                    # After ALL IN the target header may be blank or OCR may
+                    # miss it.  The ALL IN button already selected the maximum,
+                    # so use the parsed maximum instead of downgrading to call.
+                    target = max_amount
+                    self._log(
+                        logging.INFO,
+                        "ALL IN target missing; using panel max amount %s",
+                        f"{max_amount:,.0f}",
+                    )
+                elif self.bet_chosen == "ALL IN" and panel.confirm is not None:
+                    # Never turn an intended ALL IN into a call just because the
+                    # target text was unreadable; confirm the selected all-in
+                    # sizing panel (the ALL IN button was already clicked).
+                    self._log(
+                        logging.WARNING,
+                        "ALL IN target unreadable; confirming selected ALL IN panel",
+                    )
+                    self._click_item(panel.confirm, width, height, "confirm ALL IN without target")
+                    self.bet_confirm_click_at = now
+                    self.bet_phase = 2
+                    self.panel_acted_at = now
+                    self.panel_confirm_clicked = True
+                    self.hero_allin = True
+                    self.bet_last_target = None
+                    return
+                else:
+                    self._log(logging.WARNING, "bet panel target amount missing after choosing %s", self.bet_chosen)
+                    self._fallback_from_panel(bar, items, width, height, now, "target missing")
+                    return
             self.bet_last_target = target
             valid = target > 0
             if max_amount is not None and target > max_amount * 1.001:
