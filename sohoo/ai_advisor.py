@@ -239,6 +239,7 @@ class AIDecisionAdvisor:
             "spr": spr,
             "big_blind": big_blind,
             "players": table.get("players") or [],
+            "action_history": list(table.get("action_history") or []),
             "dealer": table.get("dealer_seat"),
             "call_kind": table.get("call_kind"),
             "call_is_allin": table.get("call_is_allin"),
@@ -270,7 +271,7 @@ class AIDecisionAdvisor:
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "sohoo/0.3.3",
+                "User-Agent": "sohoo/0.3.4",
             },
             method="POST",
         )

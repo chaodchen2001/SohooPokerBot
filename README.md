@@ -53,6 +53,7 @@ export MY_DS_APIKEY="你的 DeepSeek API Key"
 ### v0.3 运行说明
 
 - **AI 唯一后端**：每次决策只要求 AI 返回执行结果，默认 `{"action":"fold|check_call|raise","preset":"...|null"}`；解释、equity/reason 等字段不再请求。AI 请求失败时由自动化层执行安全过牌/弃牌，不再回退 OpenSpiel。
+- **AI 行动历史**：每次 AI 决策的 state 都附带当前手牌 `action_history`，包含从翻前到当前决策前的全部已观察行动，每条含街、座位/位置、是否 Hero、动作、原始动作、金额、后手、底池。本手内不截断；下一手牌开始自动清空，不把上一手行动带入下一手。
 - **手牌记录**：每手结束自动写入 `logs/history_<时间>_actions.csv`（所有玩家逐动作）、`logs/history_<时间>_hands.csv`（Hero 桌面后手/本手净变化/累计净变化）和 `logs/history_<时间>.md`（可读复盘）。运行日志会打印三个路径。动作金额由后手变化推断，受 OCR、牌桌费用/奖池影响可能是近似值；超时自动弃牌等隐藏动作可能不可见；切换牌桌时桌面后手可能重置，资金曲线是桌面后手曲线，不等于账户余额曲线。
 - **自动切桌**：达到随机 30–50 手间隔后，在每个手牌结束检查一次；当 Hero 后手低于 `2 × 最大带入` 时，使用牌桌菜单的 `切換牌桌` 继续游戏。带入从选择牌桌界面的 `最小/最大 買入` 解析，假设当前勾选 `最大買入`。
 - **能耗/速度**：截图改用进程内 Quartz 窗口捕获，不再每帧启动 `screencapture`；Vision OCR 使用内存 JPEG（默认质量 90），高分辨率 2x 座位识别只在手牌开始时执行；点击激活优先使用 Cocoa，失败才回退 osascript。
@@ -168,3 +169,9 @@ sohoo -l 60k -h 100 -a tight
 - **诊断日志**：DEBUG 日志新增完整 `AI request state` 与 `AI raw response`，后续可直接复现/核查每次 AI 输入的对手数、后手、标签和原始输出。
 - **下注面板 ALL IN**：最大全下金额的识别区域从窗口右侧 >0.86 放宽到 >0.84，修复参考图中 7.18M 最大额读不到的问题；ALL IN 的 target 缺失时优先使用解析到的 max 金额，仍缺失时确认已选中的 ALL IN 面板，不再降级为跟注。
 - **测试**：离线测试增至 **43 项全部通过**；新增免费过牌保护、AI 状态同步、历史标签/后手、最大额解析、ALL IN target 缺失不降级为跟注等回归测试。本轮未操作真机对局，避免干扰当前游戏。
+
+#### v0.3.4 让 AI 看到完整当前手牌行动路径
+- **完整 action_history**：`HandHistory` 新增 `current_action_path()`，按顺序返回当前手牌已观察到的全部动作；`Bot` 在每次 AI 决策时将其放入 `action_history`，并由 AI engine 写入 state。每条包含 `seq/street/seat/position/is_hero/action/raw_action/amount/stack_after/pot_after`，不做条数截断。
+- **生命周期**：action_history 只来自当前手牌的 `HandRecord`；`start_hand()` 创建新记录，下一手开始时自动清空，不会把上一手行动带入新一手。AI 每次调用仍是无状态的，但每次请求都携带本手到当前为止的完整路径。
+- **提示词**：明确要求每个决策先通读 `action_history`，用它推断对手跨街范围，不要只看当前街 `last_action`；并说明下一手开始才会清空。
+- **测试**：离线测试增至 **45 项全部通过**；新增完整行动路径/跨街顺序/新一手开始重置、`Bot._decision_table` 与 AI state 携带 `action_history` 的回归测试。本轮未操作真机对局。

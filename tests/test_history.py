@@ -187,6 +187,47 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(row["hero_result"], "win")
         self.assertEqual(row["cumulative_net"], "300000")
 
+    def test_current_action_path_is_full_hand_and_resets_on_new_hand(self):
+        hh = self._new_history("path")
+        positions = make_positions()
+        hh.start_hand(1, [Card("A", "s"), Card("K", "s")], [], positions, big_blind=20_000)
+        hh.observe(1, [], {"TL": "加注"}, {"TL": 1_940_000}, 90_000, positions)
+        hh.observe(
+            1,
+            [],
+            {"TL": "加注", "TR": "跟注"},
+            {"TL": 1_940_000, "TR": 1_940_000},
+            150_000,
+            positions,
+        )
+        board = [Card("2", "h"), Card("7", "d"), Card("J", "c")]
+        hh.observe(1, board, {}, {"TL": 1_940_000, "TR": 1_940_000}, 150_000, positions)
+        hh.observe(
+            1,
+            board,
+            {"TL": "過牌", "TR": "下注"},
+            {"TL": 1_940_000, "TR": 1_800_000},
+            150_000,
+            positions,
+        )
+        path = hh.current_action_path()
+        self.assertEqual(
+            [a["action"] for a in path],
+            ["raise", "call", "check", "bet"],
+        )
+        self.assertEqual([a["street"] for a in path], ["preflop", "preflop", "flop", "flop"])
+        self.assertEqual(path[0]["seq"], 1)
+        self.assertEqual(path[0]["seat"], "TL")
+        self.assertEqual(path[0]["position"], "UTG")
+        self.assertEqual(path[0]["amount"], 60_000)
+        self.assertEqual(path[0]["stack_after"], 1_940_000)
+        self.assertEqual(path[-1]["raw_action"], "下注")
+        self.assertFalse(path[0]["is_hero"])
+
+        hh.start_hand(2, [Card("Q", "s"), Card("Q", "d")], [], positions, big_blind=20_000)
+        self.assertEqual(hh.current_action_path(), [])
+        hh.close()
+
     def test_current_seat_state_tracks_folds_labels_and_stacks(self):
         hh = self._new_history("state")
         positions = make_positions()

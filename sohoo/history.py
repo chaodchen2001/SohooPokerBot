@@ -436,6 +436,32 @@ class HandHistory:
             self._actions_file.close()
         self._closed = True
 
+    def current_action_path(self) -> List[Dict[str, Any]]:
+        """Every observed action in the current hand, in chronological order.
+
+        The list is the full hand path (preflop through the current decision)
+        and is deliberately not truncated.  When the next hand starts a new
+        HandRecord is created, so this naturally forgets the previous hand.
+        """
+        record = self._current
+        if record is None:
+            return []
+        return [
+            {
+                "seq": action.seq,
+                "street": action.street,
+                "seat": action.seat,
+                "position": action.position,
+                "is_hero": bool(action.is_hero),
+                "action": action.action,
+                "raw_action": action.raw_action,
+                "amount": action.amount,
+                "stack_after": action.stack_after,
+                "pot_after": action.pot_after,
+            }
+            for action in record.actions
+        ]
+
     def current_seat_state(self) -> Dict[str, Dict[str, Any]]:
         """Current per-seat state for the AI/position merge.
 

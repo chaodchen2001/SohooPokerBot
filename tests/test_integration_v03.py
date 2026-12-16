@@ -148,6 +148,7 @@ class IntegrationTests(unittest.TestCase):
         table = bot._decision_table(positions, bar)
         self.assertEqual(table["hand_number"], 4)
         self.assertEqual(table["big_blind"], 20000)
+        self.assertEqual(table["action_history"], [])
         self.assertEqual(table["available_actions"], ["fold", "call", "raise"])
         self.assertEqual(table["call_kind"], "call")
         self.assertFalse(table["call_is_allin"])
@@ -157,6 +158,78 @@ class IntegrationTests(unittest.TestCase):
             next(p for p in table["players"] if p["is_hero"])["stack"], 2000000.0
         )
         self.assertTrue(next(p for p in table["players"] if p["seat"] == "L")["folded"])
+
+        path = [
+            {
+                "seq": 1,
+                "street": "preflop",
+                "seat": "BR",
+                "position": "SB",
+                "is_hero": False,
+                "action": "call",
+                "raw_action": "跟注",
+                "amount": 10_000,
+                "stack_after": 1_490_000,
+                "pot_after": 40_000,
+            }
+        ]
+
+        class FakeHistory:
+            def current_action_path(self):
+                return path
+
+        bot.history = FakeHistory()
+        table = bot._decision_table(positions, bar)
+        self.assertEqual(table["action_history"], path)
+
+    def test_ai_state_includes_action_history(self):
+        from sohoo.ai_advisor import AIDecisionAdvisor
+        from sohoo.cards import Card
+
+        path = [
+            {
+                "seq": 1,
+                "street": "preflop",
+                "seat": "R",
+                "position": "UTG",
+                "is_hero": False,
+                "action": "call",
+                "raw_action": "跟注",
+                "amount": 750_000,
+                "stack_after": 9_625_704,
+                "pot_after": 525_000,
+            },
+            {
+                "seq": 2,
+                "street": "river",
+                "seat": "TL",
+                "position": "BB",
+                "is_hero": False,
+                "action": "bet",
+                "raw_action": "下注",
+                "amount": 12_000_000,
+                "stack_after": 1_905_000,
+                "pot_after": 24_070_000,
+            },
+        ]
+        advisor = AIDecisionAdvisor.__new__(AIDecisionAdvisor)
+        state = advisor._build_state(
+            hero=[Card("J", "d"), Card("K", "s")],
+            board=[Card("7", "s"), Card("K", "h"), Card("K", "d"), Card("2", "d"), Card("3", "d")],
+            opponents=1,
+            call_amount=12_000_000,
+            pot=24_070_000,
+            can_raise=True,
+            raise_is_allin=True,
+            after_ratio=1.0,
+            position="BTN",
+            effective_stack=1_905_000,
+            my_stack=12_705_000,
+            live_players=2,
+            table={"hand_number": 11, "players": [], "action_history": path, "big_blind": 150_000},
+        )
+        self.assertEqual(state["action_history"], path)
+        self.assertEqual(state["board"], ["7s", "Kh", "Kd", "2d", "3d"])
 
 
 if __name__ == "__main__":

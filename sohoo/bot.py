@@ -817,10 +817,16 @@ class Bot:
             available.append("check" if bar.call_kind == "check" else "call")
         if bar.raise_btn is not None:
             available.append("raise")
+        action_history = []
+        history = getattr(self, "history", None)
+        getter = getattr(history, "current_action_path", None) if history else None
+        if callable(getter):
+            action_history = getter()
         return {
             "hand_number": self.hand_count,
             "big_blind": self.level_bb,
             "players": players,
+            "action_history": action_history,
             "available_actions": available,
             "allowed_presets": list(PRESETS),
             "call_kind": bar.call_kind,
