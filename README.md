@@ -175,3 +175,9 @@ sohoo -l 60k -h 100 -a tight
 - **生命周期**：action_history 只来自当前手牌的 `HandRecord`；`start_hand()` 创建新记录，下一手开始时自动清空，不会把上一手行动带入新一手。AI 每次调用仍是无状态的，但每次请求都携带本手到当前为止的完整路径。
 - **提示词**：明确要求每个决策先通读 `action_history`，用它推断对手跨街范围，不要只看当前街 `last_action`；并说明下一手开始才会清空。
 - **测试**：离线测试增至 **45 项全部通过**；新增完整行动路径/跨街顺序/新一手开始重置、`Bot._decision_table` 与 AI state 携带 `action_history` 的回归测试。本轮未操作真机对局。
+
+#### v0.3.5 修复截图内存泄漏
+- **根因**：`Mirror._cg_capture()` 对 `Quartz.CGDataProviderCopyData()` 返回的 `__NSCFData` 使用了 `bytes(data)`。隔离测试发现该转换每帧约泄漏 4MB；84 手、约 72 分钟后可累积到 36GB 的 memory footprint，导致 8GB 机器 swap 用尽、系统暂停进程。
+- **修复**：改用 `memoryview(data)` 做零拷贝缓冲区视图，返回前仍用 `np.ascontiguousarray` 复制出独立 BGR 帧；不手动调用 `CGImageRelease`/`CFRelease`（PyObjC 管理包装对象，手动释放会 double-free 崩溃）。`CGWindowListCreateImage`/`CGDataProviderCopyData` 本身经隔离测试不会泄漏。
+- **验证**：修复后连续截图 100 帧 RSS 稳定在约 91MB；连续截图+OCR 60 帧 RSS 稳定在约 188MB，不再线性增长。新增回归测试验证截图走 buffer view 且不会调用 `bytes(data)`。
+- **测试**：离线测试增至 **46 项全部通过**。本轮未操作真机对局；如遇到进程被暂停，先强制结束 Python 再重启。

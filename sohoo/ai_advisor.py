@@ -271,7 +271,7 @@ class AIDecisionAdvisor:
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "sohoo/0.3.4",
+                "User-Agent": "sohoo/0.3.5",
             },
             method="POST",
         )

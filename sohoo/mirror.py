@@ -109,7 +109,13 @@ class Mirror:
                 return None
             provider = Quartz.CGImageGetDataProvider(image)
             data = Quartz.CGDataProviderCopyData(provider)
-            raw = np.frombuffer(bytes(data), dtype=np.uint8)
+            # Do NOT use bytes(data) here.  PyObjC's bytes() conversion of this
+            # __NSCFData leaks roughly 4 MB per frame (36GB after a long run).
+            # A buffer view reads the CFData in place; the returned frame below
+            # is a contiguous copy, so it stays valid after data is released by
+            # PyObjC.  The CGImage/CFData wrappers are managed by PyObjC; do not
+            # call CGImageRelease/CFRelease on them from Python (double free).
+            raw = np.frombuffer(memoryview(data), dtype=np.uint8)
             rows = raw.reshape(height, bpr)
             bgra = rows[:, : width * 4].reshape(height, width, 4)
             return np.ascontiguousarray(bgra[:, :, :3])
