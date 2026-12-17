@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -16,9 +17,12 @@ class IntegrationTests(unittest.TestCase):
 
         args = build_parser().parse_args(["-l", "20k", "-h", "2"])
         self.assertEqual(args.decision, "ai")
-        self.assertEqual(args.ai_api_key_env, "MY_DS_APIKEY")
-        self.assertEqual(args.ai_model, "deepseek-chat")
-        self.assertEqual(args.ai_max_tokens, 128)
+        # v0.4: AI values can come from the web settings database; CLI flags
+        # are overrides and therefore default to None.
+        self.assertIsNone(args.ai_api_key_env)
+        self.assertIsNone(args.ai_model)
+        self.assertIsNone(args.ai_max_tokens)
+        self.assertIsNone(args.ai_provider)
         self.assertFalse(hasattr(args, "no_ai_fallback"))
         self.assertFalse(hasattr(args, "aggression"))
 
@@ -57,12 +61,45 @@ class IntegrationTests(unittest.TestCase):
 
         env = dict(os.environ)
         env.pop("MY_DS_APIKEY", None)
-        with patch.dict(os.environ, env, clear=True):
-            with patch("sohoo.cli.setup_logging", return_value="/tmp/sohoo-test.log"):
-                with patch("sohoo.cli.Bot") as bot_cls:
-                    rc = main(["-l", "20k", "-h", "1"])
-                    self.assertEqual(rc, 2)
-                    bot_cls.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(os.environ, env, clear=True):
+                with patch("sohoo.cli.setup_logging", return_value="/tmp/sohoo-test.log"):
+                    with patch("sohoo.cli.Bot") as bot_cls:
+                        rc = main(
+                            ["-l", "20k", "-h", "1", "--db", os.path.join(directory, "test.db")]
+                        )
+                        self.assertEqual(rc, 2)
+                        bot_cls.assert_not_called()
+
+    def test_cli_uses_saved_web_settings_on_next_start(self):
+        from sohoo.cli import main
+        from sohoo.db import SohoDB
+
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = os.path.join(directory, "test.db")
+            with SohoDB(db_path) as db:
+                db.set_setting("provider", "qwen")
+                db.set_setting("api_key_qwen", "sk-from-web")
+                db.set_setting("model_qwen", "qwen-plus")
+                db.set_setting("thinking", "1")
+                db.set_setting("timeout", "7.5")
+                db.set_setting("max_tokens", "300")
+            env = dict(os.environ)
+            env.pop("MY_DS_APIKEY", None)
+            env.pop("DASHSCOPE_API_KEY", None)
+            with patch.dict(os.environ, env, clear=True):
+                with patch("sohoo.cli.setup_logging", return_value="/tmp/sohoo-test.log"):
+                    with patch("sohoo.cli.Bot") as bot_cls:
+                        bot_cls.return_value.run.return_value = True
+                        rc = main(["-l", "20k", "-h", "1", "--db", db_path])
+                        self.assertEqual(rc, 0)
+                        config = bot_cls.call_args.kwargs["ai_config"]
+                        self.assertEqual(config.provider, "qwen")
+                        self.assertEqual(config.model, "qwen-plus")
+                        self.assertEqual(config.api_key(), "sk-from-web")
+                        self.assertEqual(config.timeout, 7.5)
+                        self.assertEqual(config.max_tokens, 300)
+                        self.assertTrue(config.thinking)
 
     def test_decision_is_minimal(self):
         from sohoo.decision import Decision

@@ -19,6 +19,8 @@ from dataclasses import dataclass, replace
 from typing import Any, Dict, Optional, Sequence
 
 from .decision import Decision, PRESETS
+from .pricing import estimate_cost_cny
+from .providers import effective_model
 
 LOG = logging.getLogger("sohoo.ai")
 
@@ -44,11 +46,17 @@ class AIConfig:
     temperature: float = 0.2
     max_tokens: int = 128
     cache_seconds: float = 8.0
+    provider: str = "deepseek"
+    direct_api_key: Optional[str] = None
+    thinking: bool = False
 
     def resolved_prompt_path(self) -> str:
         return self.prompt_path or DEFAULT_PROMPT_PATH
 
     def api_key(self) -> str:
+        direct = (self.direct_api_key or "").strip()
+        if direct:
+            return direct
         key = os.environ.get(self.api_key_env, "").strip()
         if not key:
             raise AIDecisionError(
@@ -76,9 +84,13 @@ class AIDecisionAdvisor:
 
     def describe(self) -> str:
         return (
-            f"ai(model={self.config.model}, base_url={self.base_url}, "
-            f"prompt={self.prompt_path})"
+            f"ai(provider={self.config.provider}, model={self._effective_model()}, "
+            f"base_url={self.base_url}, prompt={self.prompt_path}, "
+            f"thinking={bool(self.config.thinking)})"
         )
+
+    def _effective_model(self) -> str:
+        return effective_model(self.config.provider, self.config.model, bool(self.config.thinking))
 
     # --------------------------------------------------------------- public API
     def decide(
@@ -129,10 +141,37 @@ class AIDecisionAdvisor:
                     and time.monotonic() - cached_at <= self.config.cache_seconds
                 ):
                     LOG.debug("using cached AI decision")
-                    return replace(cached_decision)
-            raw_content = self._call_api(system_prompt, state)
+                    return replace(
+                        cached_decision,
+                        cached=True,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        total_tokens=0,
+                        cost_cny=0.0,
+                        provider=self.config.provider,
+                        model=self._effective_model(),
+                        fallback=False,
+                    )
+            raw_content, usage = self._call_api(system_prompt, state)
             LOG.debug("AI raw response: %s", raw_content)
             decision = self._parse_decision(raw_content, state)
+            prompt_tokens = self._usage_int(usage, "prompt_tokens", "input_tokens")
+            completion_tokens = self._usage_int(usage, "completion_tokens", "output_tokens")
+            total_tokens = self._usage_int(usage, "total_tokens") or (prompt_tokens + completion_tokens)
+            model = self._effective_model()
+            decision = replace(
+                decision,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                provider=self.config.provider,
+                model=model,
+                cost_cny=estimate_cost_cny(
+                    self.config.provider, model, prompt_tokens, completion_tokens
+                ),
+                cached=False,
+                fallback=False,
+            )
             if self.config.cache_seconds > 0:
                 self._cache = (cache_key, time.monotonic(), decision)
             return replace(decision)
@@ -245,8 +284,21 @@ class AIDecisionAdvisor:
             "call_is_allin": table.get("call_is_allin"),
         }
 
+    @staticmethod
+    def _usage_int(usage: Any, *keys: str) -> int:
+        if not isinstance(usage, dict):
+            return 0
+        for key in keys:
+            value = usage.get(key)
+            if value is not None:
+                try:
+                    return int(value)
+                except (TypeError, ValueError):
+                    continue
+        return 0
+
     # --------------------------------------------------------------- HTTP client
-    def _call_api(self, system_prompt: str, state: Dict[str, Any]) -> str:
+    def _call_api(self, system_prompt: str, state: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
         messages = [
             {"role": "system", "content": system_prompt},
             {
@@ -257,12 +309,15 @@ class AIDecisionAdvisor:
             },
         ]
         payload = {
-            "model": self.config.model,
+            "model": self._effective_model(),
             "messages": messages,
             "temperature": self.config.temperature,
             "max_tokens": self.config.max_tokens,
             "stream": False,
         }
+        if self.config.provider == "qwen":
+            # DashScope's OpenAI-compatible Qwen3 models use this flag.
+            payload["enable_thinking"] = bool(self.config.thinking)
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
             self.endpoint,
@@ -271,7 +326,7 @@ class AIDecisionAdvisor:
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "sohoo/0.3.8",
+                "User-Agent": "sohoo/0.4.0",
             },
             method="POST",
         )
@@ -318,7 +373,7 @@ class AIDecisionAdvisor:
             raise AIDecisionError(f"API response has empty content (finish_reason={finish})")
         usage = response_obj.get("usage")
         LOG.debug("AI response in %.2fs%s", elapsed, f" usage={usage}" if usage else "")
-        return content
+        return content, (usage if isinstance(usage, dict) else {})
 
     # --------------------------------------------------------------- parse/validate
     @staticmethod

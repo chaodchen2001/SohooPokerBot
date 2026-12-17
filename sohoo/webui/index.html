@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SOHOO · 德州扑克中控台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+  <script defer src="/vendor/chart.umd.min.js"></script>
+  <script defer src="/vendor/alpine.min.js"></script>
+</head>
+<body x-data="dashboard()" x-init="init()" x-cloak>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">♠</div>
+        <div>
+          <div class="brand-title">SOHOO <span>中控台</span></div>
+          <div class="brand-sub">竞技联盟德州扑克 · 数据与模型控制</div>
+        </div>
+      </div>
+      <nav class="nav">
+        <button :class="{'active': tab === 'home'}" @click="switchTab('home')">首页</button>
+        <button :class="{'active': tab === 'history'}" @click="switchTab('history')">历史对局</button>
+        <button :class="{'active': tab === 'settings'}" @click="switchTab('settings')">设置</button>
+      </nav>
+      <div class="live-dot"><span></span> 本地 SQLite</div>
+    </header>
+
+    <main>
+      <!-- 首页 -->
+      <section x-show="tab === 'home'" class="page">
+        <div class="page-heading">
+          <div>
+            <h1>牌局总览</h1>
+            <p class="muted">资金曲线、Hero 倾向、AI 使用量和实时日志</p>
+          </div>
+          <button class="btn ghost" @click="loadOverview()">刷新数据</button>
+        </div>
+
+        <div class="stat-grid">
+          <div class="stat-card">
+            <div class="stat-label">已玩手牌</div>
+            <div class="stat-value" x-text="overview.totals.hands ?? '—'"></div>
+            <div class="stat-note" x-text="'历史数据库 ' + (overview.totals.ai_decisions ? '· 含 v0.4 AI 记录' : '· 旧数据无 AI 决策记录')"></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">累计盈亏</div>
+            <div class="stat-value" :class="netClass(overview.totals.net)" x-text="fmtSigned(overview.totals.net)"></div>
+            <div class="stat-note">按手牌净变化累计</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">胜率</div>
+            <div class="stat-value" x-text="pct(overview.totals.win_rate)"></div>
+            <div class="stat-note" x-text="(overview.totals.wins ?? 0) + ' 手盈利'"></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">AI 决策</div>
+            <div class="stat-value" x-text="overview.totals.ai_decisions ?? '—'"></div>
+            <div class="stat-note" x-text="'fallback ' + (overview.totals.ai_fallbacks ?? 0) + ' · cache ' + (overview.totals.ai_cached ?? 0)"></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">累计 Token</div>
+            <div class="stat-value" x-text="fmtInt(overview.totals.total_tokens)"></div>
+            <div class="stat-note">所有 AI 请求</div>
+          </div>
+          <div class="stat-card gold">
+            <div class="stat-label">估算费用</div>
+            <div class="stat-value" x-text="'¥ ' + fmt(overview.totals.cost_cny)"></div>
+            <div class="stat-note">按内置价格表 · CNY</div>
+          </div>
+        </div>
+
+        <div class="dashboard-grid">
+          <article class="panel chart-panel">
+            <div class="panel-head">
+              <div>
+                <h2>资金曲线</h2>
+                <p class="muted">累计净变化（桌面后手曲线）</p>
+              </div>
+              <div class="pill" x-text="'共 ' + (overview.equity_curve ? overview.equity_curve.length : 0) + ' 手'"></div>
+            </div>
+            <div class="chart-wrap"><canvas x-ref="equityChart"></canvas></div>
+          </article>
+
+          <article class="panel hero-panel">
+            <div class="panel-head">
+              <div>
+                <h2>Hero 数据</h2>
+                <p class="muted">基于当前数据库全部手牌</p>
+              </div>
+            </div>
+            <div class="metric">
+              <div class="metric-top"><span>入池率 VPIP</span><b x-text="pct(overview.hero.vpip)"></b></div>
+              <div class="bar"><i :style="'width:' + barWidth(overview.hero.vpip)"></i></div>
+            </div>
+            <div class="metric">
+              <div class="metric-top"><span>翻前加注率 PFR</span><b x-text="pct(overview.hero.pfr)"></b></div>
+              <div class="bar"><i :style="'width:' + barWidth(overview.hero.pfr)"></i></div>
+            </div>
+            <div class="metric">
+              <div class="metric-top"><span>3-bet 频率</span><b x-text="pct(overview.hero.three_bet)"></b></div>
+              <div class="bar"><i :style="'width:' + barWidth(overview.hero.three_bet)"></i></div>
+              <div class="metric-note" x-text="(overview.hero.three_bet_hands ?? 0) + ' / ' + (overview.hero.three_bet_opportunities ?? 0) + ' 次面对加注机会'"></div>
+            </div>
+            <div class="metric">
+              <div class="metric-top"><span>激进度</span><b x-text="pct(overview.hero.aggression)"></b></div>
+              <div class="bar"><i :style="'width:' + barWidth(overview.hero.aggression)"></i></div>
+              <div class="metric-note">翻后 bet/raise 占 bet/raise/call 比例</div>
+            </div>
+            <div class="hero-foot">
+              <div><span>AI 决策</span><b x-text="overview.totals.ai_decisions ?? 0"></b></div>
+              <div><span>历史 Token</span><b x-text="fmtInt(overview.totals.total_tokens)"></b></div>
+              <div><span>累计费用</span><b x-text="'¥ ' + fmt(overview.totals.cost_cny)"></b></div>
+            </div>
+          </article>
+        </div>
+
+        <article class="panel log-panel">
+          <div class="panel-head">
+            <div>
+              <h2>实时日志</h2>
+              <p class="muted">最新日志文件尾部（最多 1 MB）<span x-show="logsPath"> · <span x-text="logsPath"></span></span></p>
+            </div>
+            <div class="log-meta">
+              <span x-show="logsTruncated" class="tag">已截取末尾 1MB</span>
+              <span class="tag" x-text="logUpdated"></span>
+            </div>
+          </div>
+          <pre class="log-box" x-ref="logBox" x-text="logs || '暂无日志'"></pre>
+        </article>
+      </section>
+
+      <!-- 历史对局 -->
+      <section x-show="tab === 'history'" class="page">
+        <div class="page-heading">
+          <div>
+            <h1>历史对局</h1>
+            <p class="muted">每页最多 20 手 · 点击任意一行查看完整行动路径</p>
+          </div>
+          <button class="btn ghost" @click="loadHands(1)">刷新</button>
+        </div>
+
+        <div class="panel filters">
+          <label>结果
+            <select x-model="filters.result" @change="loadHands(1)">
+              <option value="">全部</option>
+              <option value="win">盈利</option>
+              <option value="loss">亏损</option>
+              <option value="break-even">持平</option>
+            </select>
+          </label>
+          <label>位置
+            <select x-model="filters.position" @change="loadHands(1)">
+              <option value="">全部</option>
+              <template x-for="p in positions" :key="p">
+                <option :value="p" x-text="p"></option>
+              </template>
+            </select>
+          </label>
+          <label>开始日期
+            <input type="date" x-model="filters.date_from" @change="loadHands(1)">
+          </label>
+          <label>结束日期
+            <input type="date" x-model="filters.date_to" @change="loadHands(1)">
+          </label>
+          <label class="grow">搜索手牌/公共牌
+            <input type="search" placeholder="例如 Jd 或 As Kd" x-model="filters.q" @keydown.enter="loadHands(1)">
+          </label>
+          <button class="btn" @click="loadHands(1)">筛选</button>
+          <button class="btn ghost" @click="resetFilters()">重置</button>
+        </div>
+
+        <div class="panel table-panel">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>时间</th>
+                  <th>位置</th>
+                  <th>手牌</th>
+                  <th>公共牌</th>
+                  <th>最后一次行动</th>
+                  <th>行动 EV</th>
+                  <th>盈亏</th>
+                  <th>AI 决策</th>
+                  <th>底池</th>
+                </tr>
+              </thead>
+              <tbody>
+                <template x-for="hand in hands" :key="hand.id">
+                  <tr @click="openHand(hand.id)" class="clickable">
+                    <td><span class="id-chip" x-text="'#' + hand.id"></span></td>
+                    <td class="time" x-text="fmtTime(hand.started_at)"></td>
+                    <td><span class="pos" x-text="hand.hero_position || '—'"></span></td>
+                    <td class="cards" x-text="hand.hero_cards || '—'"></td>
+                    <td class="cards board" x-text="hand.board || '—'"></td>
+                    <td>
+                      <div x-text="actionText(hand.last_action)"></div>
+                      <div class="subline" x-show="hand.hero_last_action" x-text="actionText(hand.hero_last_action)"></div>
+                    </td>
+                    <td><span class="na" title="v0.4 暂未接入 solver/equity 计算">N/A</span></td>
+                    <td :class="netClass(hand.hero_net)" x-text="fmtSigned(hand.hero_net)"></td>
+                    <td x-text="hand.ai_decision_count ?? 0"></td>
+                    <td x-text="fmt(hand.final_pot)"></td>
+                  </tr>
+                </template>
+                <tr x-show="!loading && hands.length === 0">
+                  <td colspan="10" class="empty">没有符合条件的牌局</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="pager">
+            <span class="muted" x-text="'共 ' + totalHands + ' 手 · 第 ' + page + ' / ' + pages + ' 页'"></span>
+            <div class="pager-buttons">
+              <button class="btn ghost" :disabled="page <= 1 || loading" @click="loadHands(page - 1)">上一页</button>
+              <button class="btn ghost" :disabled="page >= pages || loading" @click="loadHands(page + 1)">下一页</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 设置 -->
+      <section x-show="tab === 'settings'" class="page">
+        <div class="page-heading">
+          <div>
+            <h1>设置</h1>
+            <p class="muted">保存到本地数据库，下次启动 Bot 生效；系统提示词保存到文件</p>
+          </div>
+        </div>
+
+        <div class="settings-grid">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>大模型</h2>
+                <p class="muted">支持 DeepSeek 与通义千问（DashScope 兼容接口）</p>
+              </div>
+            </div>
+
+            <div class="form-grid">
+              <label>厂商
+                <select x-model="settings.provider" @change="providerChanged()">
+                  <template x-for="provider in settings.providers" :key="provider.id">
+                    <option :value="provider.id" x-text="provider.label"></option>
+                  </template>
+                </select>
+              </label>
+              <label>模型
+                <div class="row">
+                  <select x-model="currentModel" class="grow">
+                    <template x-for="model in modelOptions" :key="model">
+                      <option :value="model" x-text="model"></option>
+                    </template>
+                  </select>
+                  <button class="btn ghost small" @click="refreshModels()" :disabled="loadingModels" x-text="loadingModels ? '获取中…' : '刷新模型'"></button>
+                </div>
+              </label>
+              <label class="span-2">API Key
+                <input type="password" x-model="apiKey" :placeholder="apiKeyPlaceholder()" autocomplete="off">
+                <span class="hint" x-text="settings.has_api_key && settings.has_api_key[settings.provider] ? '已保存（' + settings.api_keys[settings.provider] + '）；留空表示不修改' : '尚未保存 API Key'"></span>
+              </label>
+              <label>超时（秒）
+                <input type="number" step="0.1" min="0.1" x-model.number="settings.timeout">
+              </label>
+              <label>输出 Token 上限
+                <input type="number" step="1" min="1" x-model.number="settings.max_tokens">
+              </label>
+              <label class="check span-2">
+                <input type="checkbox" x-model="settings.thinking">
+                <span>开启思考深度 <span class="hint" x-text="settings.provider === 'deepseek' ? '（DeepSeek 使用 deepseek-reasoner）' : '（Qwen 发送 enable_thinking）'"></span></span>
+              </label>
+            </div>
+            <div class="action-row">
+              <button class="btn primary" @click="saveSettings()" :disabled="savingSettings" x-text="savingSettings ? '保存中…' : '保存模型设置'"></button>
+              <span class="status" x-text="modelsMessage"></span>
+            </div>
+            <div class="hint-box" x-show="modelsSourceNote" x-text="modelsSourceNote"></div>
+          </article>
+
+          <article class="panel prompt-panel">
+            <div class="panel-head">
+              <div>
+                <h2>系统提示词</h2>
+                <p class="muted">编辑并保存后会用于下一次 Bot 启动</p>
+              </div>
+              <button class="btn ghost small" @click="loadPrompt()">重新加载</button>
+            </div>
+            <textarea class="prompt-editor" x-model="promptText" spellcheck="false"></textarea>
+            <div class="action-row">
+              <button class="btn primary" @click="savePrompt()" :disabled="savingPrompt" x-text="savingPrompt ? '保存中…' : '保存提示词'"></button>
+              <span class="status" x-text="promptMessage"></span>
+            </div>
+            <div class="hint-box" x-text="'文件：' + promptPath"></div>
+          </article>
+        </div>
+
+        <article class="panel info-panel">
+          <div class="panel-head"><div><h2>说明</h2></div></div>
+          <ul class="notes">
+            <li>模型、API Key、超时、输出长度、思考深度保存在本地 SQLite（<code>data/sohoo.db</code>），文件权限为 0600。</li>
+            <li>修改保存后，下一次执行 <code>sohoo -l ... -h ...</code> 时生效；正在运行的 Bot 不会热切换。</li>
+            <li>模型列表通过 API Key 实时向厂商请求；部分厂商（例如 Qwen 兼容接口）不提供 <code>/models</code> 时使用内置列表并标注。</li>
+            <li>系统提示词直接写回 <code>sohoo/prompts/gto_system_prompt.md</code>。</li>
+          </ul>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <!-- 牌局详情 -->
+  <template x-if="detail">
+    <div class="modal-backdrop" @click.self="closeDetail()">
+      <div class="modal">
+        <div class="modal-head">
+          <div>
+            <div class="eyebrow" x-text="'HAND #' + detail.id + ' · ' + fmtTime(detail.started_at)"></div>
+            <h2 x-text="(detail.hero_cards || '—') + ' · ' + (detail.hero_position || '?')"></h2>
+          </div>
+          <button class="icon-btn" @click="closeDetail()">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="detail-stats">
+            <div><span>公共牌</span><b class="cards" x-text="detail.board || '—'"></b></div>
+            <div><span>Hero 盈亏</span><b :class="netClass(detail.hero_net)" x-text="fmtSigned(detail.hero_net)"></b></div>
+            <div><span>最终底池</span><b x-text="fmt(detail.final_pot)"></b></div>
+            <div><span>动作数</span><b x-text="detail.action_count ?? 0"></b></div>
+            <div><span>最后行动</span><b x-text="actionText(detail.last_action)"></b></div>
+            <div><span>Hero 最后</span><b x-text="actionText(detail.hero_last_action)"></b></div>
+          </div>
+
+          <div class="detail-section" x-show="detail.ai_decisions && detail.ai_decisions.length">
+            <h3>AI 决策记录 <span class="pill" x-text="detail.ai_decisions.length + ' 次'"></span></h3>
+            <template x-for="d in detail.ai_decisions" :key="d.id">
+              <div class="decision-row">
+                <div class="decision-main">
+                  <span class="decision-action" x-text="d.action + (d.preset ? ' / ' + d.preset : '')"></span>
+                  <span class="decision-meta" x-text="(d.provider || '') + (d.model ? ' · ' + d.model : '') + ' · ' + (d.total_tokens || 0) + ' tokens' + (d.cached ? ' · cached' : '') + (d.fallback ? ' · fallback' : '')"></span>
+                </div>
+                <div class="decision-reason" x-text="d.reason || '（无解释）'"></div>
+                <div class="decision-meta" x-text="d.street + ' · ¥ ' + fmt(d.cost_cny || 0)"></div>
+              </div>
+            </template>
+          </div>
+          <div class="detail-section" x-show="!detail.ai_decisions || detail.ai_decisions.length === 0">
+            <h3>AI 决策记录</h3>
+            <p class="muted">这手牌没有 AI 决策记录（历史迁移数据或旧版本）。</p>
+          </div>
+
+          <div class="detail-section">
+            <h3>完整行动路径</h3>
+            <div class="street-list">
+              <template x-for="street in streets" :key="street">
+                <div class="street-block" x-show="actionsForStreet(street).length">
+                  <div class="street-title" x-text="streetLabel(street)"></div>
+                  <template x-for="a in actionsForStreet(street)" :key="a.id">
+                    <div class="action-line" :class="{'hero-action': a.is_hero}">
+                      <span class="seq" x-text="'#' + a.seq"></span>
+                      <span class="who" x-text="a.seat + (a.is_hero ? ' (Hero)' : '') + ' · ' + (a.position || '?')"></span>
+                      <span class="act" x-text="a.raw_action || a.action"></span>
+                      <span class="amt" x-text="a.amount ? fmt(a.amount) : ''"></span>
+                      <span class="stack" x-text="a.stack_after ? '后手 ' + fmt(a.stack_after) : ''"></span>
+                    </div>
+                  </template>
+                </div>
+              </template>
+              <div x-show="!detail.actions || detail.actions.length === 0" class="muted">未记录到动作</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </template>
+
+  <div class="toast" x-show="toast" x-transition x-text="toast"></div>
+</body>
+</html>

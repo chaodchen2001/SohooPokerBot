@@ -21,6 +21,16 @@ class Decision:
     action: str  # fold | check_call | raise
     preset: Optional[str] = None  # 1/2底池 | 全底池 | 2倍底池 | ALL IN
     reason: str = ""
+    # Execution metadata used by the v0.4 web console; not part of the action
+    # contract and safe to leave at defaults.
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    provider: str = ""
+    model: str = ""
+    cached: bool = False
+    fallback: bool = False
+    cost_cny: Optional[float] = None
 
 
 class DecisionEngine(Protocol):

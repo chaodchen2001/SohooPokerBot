@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import csv
 import os
+import sqlite3
 import tempfile
 import unittest
 
@@ -44,7 +44,15 @@ class HistoryTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _new_history(self, stem="h"):
-        return HandHistory(self.dir, stem)
+        db_path = os.path.join(self.dir, "sohoo.db")
+        self.db_path = db_path
+        self.stem = stem
+        return HandHistory(db_path, stem)
+
+    def _query(self, sql, params=()):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(sql, params).fetchall()]
 
     def test_normalize_action(self):
         self.assertEqual(normalize_action("加注"), "raise")
@@ -120,29 +128,25 @@ class HistoryTests(unittest.TestCase):
         hh.end_hand(board=board, positions=positions)
         hh.close()
 
-        self.assertTrue(os.path.exists(os.path.join(self.dir, "full_hands.csv")))
-        self.assertTrue(os.path.exists(os.path.join(self.dir, "full_actions.csv")))
-        self.assertTrue(os.path.exists(os.path.join(self.dir, "full.md")))
-        with open(os.path.join(self.dir, "full_actions.csv"), encoding="utf-8") as fh:
-            rows = list(csv.DictReader(fh))
+        self.assertEqual([name for name in os.listdir(self.dir) if name.endswith((".csv", ".md"))], [])
+        rows = self._query("SELECT * FROM actions ORDER BY seq")
         self.assertEqual(
             [r["action"] for r in rows],
             ["raise", "call", "fold", "fold", "fold", "call", "check", "check"],
         )
         self.assertEqual([r["seat"] for r in rows[:6]], ["TL", "TR", "R", "BR", "BL", "L"])
-        self.assertEqual(rows[0]["amount"], "60000")
-        self.assertEqual(rows[1]["amount"], "60000")
-        self.assertEqual(rows[5]["amount"], "40000")
+        self.assertEqual(rows[0]["amount"], 60000.0)
+        self.assertEqual(rows[1]["amount"], 60000.0)
+        self.assertEqual(rows[5]["amount"], 40000.0)
         self.assertEqual(rows[6]["street"], "flop")
         self.assertEqual(rows[6]["board"], "2h 7d Jc")
-        self.assertEqual(rows[4]["is_hero"], "1")
-        with open(os.path.join(self.dir, "full_hands.csv"), encoding="utf-8") as fh:
-            hands = list(csv.DictReader(fh))
+        self.assertEqual(rows[4]["is_hero"], 1)
+        hands = self._query("SELECT * FROM hands")
         self.assertEqual(len(hands), 1)
-        self.assertEqual(hands[0]["hand"], "1")
+        self.assertEqual(hands[0]["session_hand"], 1)
         self.assertEqual(hands[0]["hero_position"], "SB")
-        self.assertEqual(hands[0]["buy_in"], "2400000")
-        self.assertEqual(hands[0]["action_count"], "8")
+        self.assertEqual(hands[0]["buy_in"], 2400000.0)
+        self.assertEqual(hands[0]["action_count"], 8)
 
     def test_same_label_stack_change_is_not_a_new_action(self):
         # The seat label can stay identical for a delayed stack update.  We
@@ -179,13 +183,35 @@ class HistoryTests(unittest.TestCase):
         hh.observe(1, [], {}, {"BL": 2_300_000}, 0, positions)
         hh.end_hand(board=[], positions=positions)
         hh.close()
-        with open(os.path.join(self.dir, "bankroll_hands.csv"), encoding="utf-8") as fh:
-            row = next(csv.DictReader(fh))
-        self.assertEqual(row["hero_stack_start"], "2000000")
-        self.assertEqual(row["hero_stack_end"], "2300000")
-        self.assertEqual(row["hero_net"], "300000")
+        row = self._query("SELECT * FROM hands")[0]
+        self.assertEqual(row["hero_stack_start"], 2000000.0)
+        self.assertEqual(row["hero_stack_end"], 2300000.0)
+        self.assertEqual(row["hero_net"], 300000.0)
         self.assertEqual(row["hero_result"], "win")
-        self.assertEqual(row["cumulative_net"], "300000")
+        self.assertEqual(row["cumulative_net"], 300000.0)
+
+    def test_decision_is_recorded_on_the_current_hand(self):
+        from sohoo.decision import Decision
+
+        hh = self._new_history("decision")
+        positions = make_positions()
+        hh.start_hand(1, [Card("A", "s"), Card("K", "s")], [], positions, big_blind=20_000)
+        decision = Decision(
+            "raise", "1/2底池", "价值下注", prompt_tokens=11,
+            completion_tokens=7, total_tokens=18, provider="deepseek",
+            model="deepseek-chat", cost_cny=0.0001,
+        )
+        hh.record_decision(decision, street="preflop", position="SB", opponents=5)
+        hh.end_hand(board=[], positions=positions)
+        hh.close()
+        row = self._query("SELECT * FROM ai_decisions")[0]
+        self.assertEqual(row["action"], "raise")
+        self.assertEqual(row["preset"], "1/2底池")
+        self.assertEqual(row["reason"], "价值下注")
+        self.assertEqual(row["total_tokens"], 18)
+        self.assertEqual(row["provider"], "deepseek")
+        self.assertEqual(row["model"], "deepseek-chat")
+        self.assertIsNone(row["action_ev"])
 
     def test_current_action_path_is_full_hand_and_resets_on_new_hand(self):
         hh = self._new_history("path")

@@ -2,18 +2,11 @@
 
 The game UI only shows each seat's latest action, so the recorder observes the
 table on every automation frame and turns those observations into an ordered
-action list.  It also writes a machine-readable hands CSV, an actions CSV and a
-human/LLM-friendly Markdown review report.
-
-Data files are written under ``logs`` by default:
-
-* ``history_<timestamp>_hands.csv``   -- one row per completed hand
-* ``history_<timestamp>_actions.csv`` -- one row per observed player action
-* ``history_<timestamp>.md``          -- readable report and bankroll curve
+action list.  v0.4 persists hands, actions and AI decisions in SQLite instead
+of writing CSV/Markdown history files; the web console reads the same database.
 """
 from __future__ import annotations
 
-import csv
 import logging
 import os
 import time
@@ -21,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .db import SohoDB
 from .positions import HERO_SEAT, SEAT_ORDER, TablePositions
 
 LOG = logging.getLogger("sohoo.history")
@@ -194,15 +188,14 @@ class _SeatObservation:
 
 
 class HandHistory:
-    def __init__(self, output_dir: str, stem: Optional[str] = None):
-        self.output_dir = os.path.abspath(output_dir)
-        os.makedirs(self.output_dir, exist_ok=True)
+    def __init__(self, db_path: str, stem: Optional[str] = None):
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        self.stem = stem or f"history_{stamp}"
-        self.hands_path = os.path.join(self.output_dir, f"{self.stem}_hands.csv")
-        self.actions_path = os.path.join(self.output_dir, f"{self.stem}_actions.csv")
-        self.report_path = os.path.join(self.output_dir, f"{self.stem}.md")
+        self.db_path = os.path.abspath(db_path)
+        self.stem = stem or f"live_{stamp}"
         self.started_at = _now_iso()
+        self.db = SohoDB(self.db_path)
+        self.session_id = self.db.ensure_session(self.stem, self.started_at, label=self.stem)
+        self._current_db_id: Optional[int] = None
         self._hands: List[HandRecord] = []
         self._current: Optional[HandRecord] = None
         self._obs: Dict[str, _SeatObservation] = {}
@@ -211,15 +204,6 @@ class HandHistory:
         self._seq = 0
         self._cumulative_net = 0.0
         self._closed = False
-        self._hands_file = open(self.hands_path, "w", encoding="utf-8", newline="")
-        self._actions_file = open(self.actions_path, "w", encoding="utf-8", newline="")
-        self._hands_writer = csv.writer(self._hands_file)
-        self._actions_writer = csv.writer(self._actions_file)
-        self._hands_writer.writerow(HANDS_FIELDS)
-        self._actions_writer.writerow(ACTION_FIELDS)
-        self._hands_file.flush()
-        self._actions_file.flush()
-        self._write_report()
 
     # ------------------------------------------------------------------ lifecycle
     def start_hand(
@@ -251,6 +235,16 @@ class HandHistory:
             self._update_players(positions)
         if self._seq == 0:
             self._capture_initial_stacks()
+        self._current_db_id = self.db.create_hand(
+            self.session_id,
+            record.number,
+            record.started_at,
+            record.big_blind,
+            record.buy_in,
+            record.hero_cards,
+            record.hero_position or (positions.my_position if positions is not None else None),
+            self._positions_summary(record, positions),
+        )
         LOG.info("history: hand %d started", record.number)
 
     def observe(
@@ -367,48 +361,23 @@ class HandHistory:
             record.cumulative_net = self._cumulative_net
         if not record.positions_summary:
             record.positions_summary = self._positions_summary(record, positions)
-        # Write all actions for the completed hand, then its hands.csv row.
-        for action in record.actions:
-            self._actions_writer.writerow(
-                [
-                    action.hand,
-                    action.seq,
-                    action.street,
-                    action.detected_at,
-                    action.seat,
-                    action.position or "",
-                    "1" if action.is_hero else "0",
-                    action.action,
-                    action.raw_action,
-                    _fmt(action.amount),
-                    _fmt(action.stack_after),
-                    _fmt(action.pot_after),
-                    action.board,
-                    action.hero_cards,
-                ]
+        if self._current_db_id is not None:
+            self.db.finish_hand(
+                self._current_db_id,
+                ended_at=record.ended_at or _now_iso(),
+                board=record.board,
+                hero_position=record.hero_position,
+                hero_stack_start=record.hero_stack_start,
+                hero_stack_end=record.hero_stack_end,
+                hero_net=record.hero_net,
+                cumulative_net=record.cumulative_net,
+                hero_result=record.hero_result,
+                final_pot=record.final_pot,
+                action_count=len(record.actions),
+                positions_summary=record.positions_summary,
+                actions=record.actions,
             )
-        self._actions_file.flush()
-        self._hands_writer.writerow(
-            [
-                record.number,
-                record.started_at,
-                record.ended_at,
-                _fmt(record.big_blind),
-                _fmt(record.buy_in),
-                record.hero_position or "",
-                record.hero_cards,
-                record.board,
-                _fmt(record.hero_stack_start),
-                _fmt(record.hero_stack_end),
-                _fmt(record.hero_net),
-                _fmt(record.cumulative_net),
-                record.hero_result,
-                _fmt(record.final_pot),
-                len(record.actions),
-                record.positions_summary,
-            ]
-        )
-        self._hands_file.flush()
+        self._current_db_id = None
         self._hands.append(record)
         self._current = None
         self._obs = {}
@@ -420,20 +389,39 @@ class HandHistory:
             _fmt_h(record.hero_stack_start),
             _fmt_h(record.hero_stack_end),
         )
-        self._write_report()
+
+    def record_decision(
+        self,
+        decision: Any,
+        *,
+        street: Optional[str] = None,
+        position: Optional[str] = None,
+        opponents: Optional[int] = None,
+        call_amount: Optional[float] = None,
+        pot: Optional[float] = None,
+        pot_odds: Optional[float] = None,
+    ) -> None:
+        """Persist one AI decision on the current hand (used by the web log)."""
+        if self._current is None or self._current_db_id is None:
+            return
+        self.db.record_decision(
+            self._current_db_id,
+            decision,
+            street=street or self._current.street,
+            position=position or self._current.hero_position,
+            opponents=opponents,
+            call_amount=call_amount,
+            pot=pot,
+            pot_odds=pot_odds,
+        )
 
     def close(self) -> None:
         if self._closed:
             return
         if self._current is not None:
             self.end_hand(reason="session close")
-        self._write_report(final=True)
-        try:
-            self._hands_file.flush()
-            self._actions_file.flush()
-        finally:
-            self._hands_file.close()
-            self._actions_file.close()
+        self.db.update_session(self.session_id, ended_at=_now_iso())
+        self.db.close()
         self._closed = True
 
     def current_action_path(self) -> List[Dict[str, Any]]:
@@ -735,102 +723,3 @@ class HandHistory:
         return " ".join(parts)
 
     # ------------------------------------------------------------------ report
-    def _write_report(self, final: bool = False) -> None:
-        lines: List[str] = []
-        lines.append("# Sohoo 手牌记录")
-        lines.append("")
-        lines.append(f"- 会话开始：{self.started_at}")
-        if final:
-            lines.append(f"- 会话结束：{_now_iso()}")
-        lines.append(f"- 手牌数：{len(self._hands)}")
-        lines.append(f"- 动作 CSV：`{os.path.basename(self.actions_path)}`")
-        lines.append(f"- 手牌 CSV：`{os.path.basename(self.hands_path)}`")
-        lines.append("")
-        lines.append(
-            "> 数据由自动化程序逐帧观察牌桌生成；动作顺序根据牌桌行动顺序推断。"
-            "只包含屏幕上能观察到的动作，超时自动弃牌等隐藏动作可能缺失；动作金额由后手变化推断，"
-            "受 OCR 及牌桌费用/奖池影响，可能为近似值。"
-        )
-        lines.append("")
-        lines.append("## 资金曲线")
-        lines.append("")
-        if self._hands:
-            table = [
-                "| 手牌 | 结束时间 | Hero 后手 | 本手净变化 | 累计净变化 | 结果 |",
-                "|---:|---|---:|---:|---:|---|",
-            ]
-            for h in self._hands:
-                table.append(
-                    "| {n} | {time} | {stack} | {net} | {cum} | {result} |".format(
-                        n=h.number,
-                        time=h.ended_at or "",
-                        stack=_fmt_h(h.hero_stack_end),
-                        net=_fmt_h(h.hero_net),
-                        cum=_fmt_h(h.cumulative_net),
-                        result=h.hero_result,
-                    )
-                )
-            lines.extend(table)
-            lines.append("")
-            ends = [h.hero_stack_end for h in self._hands if h.hero_stack_end is not None]
-            cumulative_values = [
-                h.cumulative_net for h in self._hands if h.cumulative_net is not None
-            ]
-            if ends:
-                lines.append(f"Hero 后手走势：`{_sparkline(ends)}`")
-            if cumulative_values:
-                lines.append(f"累计净变化走势：`{_sparkline(cumulative_values)}`")
-            lines.append("")
-        else:
-            lines.append("（暂无已完成手牌）")
-            lines.append("")
-        for h in self._hands:
-            lines.extend(self._hand_report_lines(h))
-        try:
-            with open(self.report_path, "w", encoding="utf-8") as fh:
-                fh.write("\n".join(lines).rstrip() + "\n")
-        except OSError:
-            LOG.exception("could not write history report %s", self.report_path)
-
-    def _hand_report_lines(self, h: HandRecord) -> List[str]:
-        lines: List[str] = []
-        lines.append(f"## 第 {h.number} 手")
-        lines.append("")
-        lines.append(f"- 时间：{h.started_at} → {h.ended_at or '进行中'}")
-        lines.append(f"- 盲注：{_fmt_h(h.big_blind)} / 带入：{_fmt_h(h.buy_in)}")
-        lines.append(f"- Hero：{h.hero_position or '?'}，手牌 `{h.hero_cards or '?'}`")
-        lines.append(f"- 公共牌：`{h.board or '-'}`")
-        lines.append(f"- 初始玩家：{h.positions_summary or '?'}")
-        lines.append(
-            "- 结果：Hero {start} → {end}（{net}），底池 {pot}，共 {count} 个动作".format(
-                start=_fmt_h(h.hero_stack_start),
-                end=_fmt_h(h.hero_stack_end),
-                net=_fmt_h(h.hero_net),
-                pot=_fmt_h(h.final_pot),
-                count=len(h.actions),
-            )
-        )
-        lines.append("")
-        lines.append("### 行动路径")
-        lines.append("")
-        if not h.actions:
-            lines.append("- （未观测到行动）")
-            lines.append("")
-            return lines
-        for street in STREETS + ("unknown",):
-            street_actions = [a for a in h.actions if a.street == street]
-            if not street_actions:
-                continue
-            lines.append(f"#### {street}")
-            lines.append("")
-            for a in street_actions:
-                who = f"{a.seat}{'*' if a.is_hero else ''} ({a.position or '?'})"
-                text = f"- {a.seq}. {who}：{a.action}"
-                if a.amount is not None:
-                    text += f"，投入 {_fmt_h(a.amount)}"
-                text += f"，后手 {_fmt_h(a.stack_after)}"
-                if a.pot_after is not None:
-                    text += f"，底池 {_fmt_h(a.pot_after)}"
-                lines.append(text)
-            lines.append("")
-        return lines

@@ -61,7 +61,11 @@ class AIAdvisorTests(unittest.TestCase):
                 body = json.dumps(
                     {
                         "choices": [{"message": {"content": content}}],
-                        "usage": {"total_tokens": 42},
+                        "usage": {
+                            "prompt_tokens": 30,
+                            "completion_tokens": 12,
+                            "total_tokens": 42,
+                        },
                     }
                 ).encode("utf-8")
                 self.send_response(200)
@@ -151,6 +155,44 @@ class AIAdvisorTests(unittest.TestCase):
         again = self._call()
         self.assertEqual(again.action, "raise")
         self.assertEqual(self.request_count, 1)
+
+    def test_usage_tokens_are_preserved_and_cache_hits_are_zero(self):
+        decision = self._call()
+        self.assertEqual(decision.prompt_tokens, 30)
+        self.assertEqual(decision.completion_tokens, 12)
+        self.assertEqual(decision.total_tokens, 42)
+        self.assertEqual(decision.provider, "deepseek")
+        self.assertEqual(decision.model, "test-model")
+        self.assertFalse(decision.cached)
+        self.assertIsNone(decision.cost_cny)
+        again = self._call()
+        self.assertTrue(again.cached)
+        self.assertEqual(again.total_tokens, 0)
+        self.assertEqual(again.cost_cny, 0.0)
+
+    def test_cost_is_estimated_for_known_model(self):
+        self.engine.config.model = "deepseek-chat"
+        decision = self._call()
+        self.assertAlmostEqual(decision.cost_cny, (30 * 2.0 + 12 * 8.0) / 1_000_000)
+
+    def test_thinking_depth_maps_to_provider_specific_settings(self):
+        self.engine.config.cache_seconds = 0.0
+        self.engine.config.provider = "deepseek"
+        self.engine.config.model = "deepseek-chat"
+        self.engine.config.thinking = True
+        self._call()
+        self.assertEqual(self.last_request["body"]["model"], "deepseek-reasoner")
+        self.assertNotIn("enable_thinking", self.last_request["body"])
+
+        self.engine.config.provider = "qwen"
+        self.engine.config.model = "qwen-plus"
+        self._call()
+        self.assertEqual(self.last_request["body"]["model"], "qwen-plus")
+        self.assertTrue(self.last_request["body"]["enable_thinking"])
+
+        self.engine.config.thinking = False
+        self._call()
+        self.assertFalse(self.last_request["body"]["enable_thinking"])
 
     def test_json_code_fence_is_accepted(self):
         self.response_content = "```json\n" + self.response_content + "\n```"

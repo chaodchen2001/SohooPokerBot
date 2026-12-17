@@ -15,6 +15,7 @@
 - 截屏：Quartz 进程内窗口捕获（v0.3）
 - 自动点击：随意
 - 自动点击离散程度/空间熵增：NumPy、SciPy
+- 数据与中控台：SQLite（`data/sohoo.db`）+ Python 标准库 HTTP 服务；前端 Alpine.js + Chart.js（本地 vendor，无构建步骤）
 
 ## 安装与运行
 
@@ -23,11 +24,17 @@
 ```shell
 pip3 install -r requirements.txt
 
-# API key（v0.3 起 AI 为唯一决策引擎，必须设置）
+# API key：v0.4 起可在 web 设置页保存到本地数据库；环境变量仍作为兜底
 export MY_DS_APIKEY="你的 DeepSeek API Key"
 
 # 程序入口（仓库内 bin/sohoo，或已链接到 ~/.local/bin/sohoo）
 ./bin/sohoo -l 20k -h 10
+
+# v0.4：启动本地数据中控台（独立进程，默认 http://127.0.0.1:8765）
+./bin/sohoo web
+
+# 旧版 CSV/Markdown 历史一次性迁移到 SQLite；成功后删除旧对局数据
+./bin/sohoo migrate --delete
 
 # 可选参数
 #   -l LEVEL      牌局级别；20k 表示盲注 10K/20K
@@ -38,12 +45,15 @@ export MY_DS_APIKEY="你的 DeepSeek API Key"
 #   --seed N       固定随机种子（复现测试用）
 #   --max-minutes  总超时保护
 #
+#   --db FILE                        SQLite 路径，默认 ./data/sohoo.db
 #   --decision ai  v0.2 兼容参数；AI 是唯一后端，OpenSpiel 已移除
-#   --ai-api-key-env NAME            API key 环境变量，默认 MY_DS_APIKEY
-#   --ai-model NAME                  默认 deepseek-chat
-#   --ai-base-url URL                默认 https://api.deepseek.com
-#   --ai-prompt FILE                 可编辑系统提示词
-#   --ai-timeout / --ai-temperature / --ai-max-tokens / --ai-cache-seconds
+#   --ai-provider deepseek|qwen      覆盖 web 设置中的厂商
+#   --ai-api-key-env NAME            API key 环境变量；未传时 deepseek=MY_DS_APIKEY、qwen=DASHSCOPE_API_KEY
+#   --ai-model NAME                  覆盖 web 设置中的模型
+#   --ai-base-url URL                覆盖厂商默认 base URL
+#   --ai-prompt FILE                 覆盖系统提示词文件
+#   --ai-timeout / --ai-max-tokens   不传时读取 web 设置（默认 4.5 / 128）
+#   --ai-temperature / --ai-cache-seconds
 #                                    --ai-max-tokens 默认 128（action + 简短 reason）
 # 已移除：-a/--aggression、--no-ai-fallback、--decision open_spiel
 ```
@@ -54,7 +64,7 @@ export MY_DS_APIKEY="你的 DeepSeek API Key"
 
 - **AI 唯一后端**：每次决策要求 AI 返回 `action`、`preset` 和一句简短的 `reason`（例如 `{"action":"fold","reason":"..."}`）；reason 只用于日志复盘，不参与执行。equity/share/pot_odds 等字段不再请求。AI 请求失败时由自动化层执行安全过牌/弃牌，不再回退 OpenSpiel。
 - **AI 行动历史**：每次 AI 决策的 state 都附带当前手牌 `action_history`，包含从翻前到当前决策前的全部已观察行动，每条含街、座位/位置、是否 Hero、动作、原始动作、金额、后手、底池。本手内不截断；下一手牌开始自动清空，不把上一手行动带入下一手。
-- **手牌记录**：每手结束自动写入 `logs/history_<时间>_actions.csv`（所有玩家逐动作）、`logs/history_<时间>_hands.csv`（Hero 桌面后手/本手净变化/累计净变化）和 `logs/history_<时间>.md`（可读复盘）。运行日志会打印三个路径。动作金额由后手变化推断，受 OCR、牌桌费用/奖池影响可能是近似值；超时自动弃牌等隐藏动作可能不可见；切换牌桌时桌面后手可能重置，资金曲线是桌面后手曲线，不等于账户余额曲线。
+- **手牌记录（v0.4 更新）**：每手结束写入 SQLite `data/sohoo.db`（hands/actions/ai_decisions）；不再生成 CSV/Markdown 对局文件。动作金额由后手变化推断，受 OCR、牌桌费用/奖池影响可能是近似值；超时自动弃牌等隐藏动作可能不可见；切换牌桌时桌面后手可能重置，资金曲线是桌面后手曲线，不等于账户余额曲线。旧版 CSV/Markdown 已迁移并删除，详见 v0.4。
 - **自动切桌**：达到随机 30–50 手间隔后，在每个手牌结束检查一次；当 Hero 后手低于 `2 × 最大带入` 时，使用牌桌菜单的 `切換牌桌` 继续游戏。带入从选择牌桌界面的 `最小/最大 買入` 解析，假设当前勾选 `最大買入`。
 - **能耗/速度**：截图改用进程内 Quartz 窗口捕获，不再每帧启动 `screencapture`；Vision OCR 使用内存 JPEG（默认质量 90），高分辨率 2x 座位识别只在手牌开始时执行；点击激活优先使用 Cocoa，失败才回退 osascript。
 - **OCR 稳定性**：每次识别新建 Vision request/handler，失败自动重试，并在线程内自动释放 PyObjC 对象；可选的 2x 座位 OCR 失败时自动退回 1x，不再中断整局运行。
@@ -198,3 +208,36 @@ sohoo -l 60k -h 100 -a tight
 - **解析与日志**：`_parse_decision()` 保留 `reason`（超过 60 字符会截断防日志过长），仍容错缺失/非字符串 reason；Bot 原有 `DECISION: ... reason=...` INFO 日志即可看到每次决策解释。`equity/share/pot_odds` 等字段继续忽略。
 - **Token**：`--ai-max-tokens` 默认从 64 调整为 128，给简短中文解释留出 JSON 输出空间。
 - **测试**：离线测试增至 **50 项全部通过**；新增/更新 reason 保留、缺失/非字符串容错、长 reason 截断、max_tokens 默认值测试。
+
+### v0.4
+### 版本需求
+- [x] 制作web数据展示中控台，配色参考./tmp/after_click3.png；自选你认为合适的前端框架，要求轻量化方便维护；
+- [x] 必须展示数据：
+- - [x] 首页
+      - [x] 资金曲线
+      - [x] hero数据（入池率、3b频率、激进度等等）
+      - [x] 已玩多少手牌、ai参与多少次决策、累计消耗多少token价值多少钱、胜率
+      - [x] 实时日志窗口，日志截取最新的1m大小就行
+- - [x] 历史对局: 用列表的方式展示，每页最多20手牌；
+      - [x] 表头：唯一id、时间、位置、手牌、公共牌、最后一次行动、行动ev、此手盈亏；还有其他我没想到的可以加进去
+      - [x] 点击列表项目弹出一个窗口可以展示这一手的详情，所有玩家的决策路径；
+      - [x] 筛选：亏损/盈利/持平、日期、位置、手牌/公共牌搜索
+- - [x] 设置
+      - [x] 大模型设置
+        - [x] 大模型厂商、模型选择（根据apikey去实时获取模型列表）、APIKEY、超时、输出长度限制、思考深度；支持 qwen/deepseek
+        - [x] 系统提示词编辑、保存
+- [x] 数据迁移工作：旧 CSV/Markdown 全部导入 SQLite，迁移完成后删除本地旧对局数据
+
+#### v0.4 实现说明
+- **技术栈**：SQLite（`data/sohoo.db`，WAL，文件权限 0600）；web 服务使用 Python 标准库 `http.server`；前端是 Alpine.js + Chart.js（`sohoo/webui/vendor/` 本地文件，无 Node 构建步骤），配色参考 `.tmp/after_click3.png` 的紫金/深蓝风格。
+- **启动**：`./bin/sohoo web`，默认监听 `127.0.0.1:8765`；可传 `--host/--port/--db/--logs-dir`。web 与 Bot 可同时运行，SQLite 使用 WAL。
+- **数据库结构**：`sessions`、`hands`、`actions`、`ai_decisions`、`settings`、`legacy_migrations`。每手牌有唯一自增 `id`，保留来源会话、时间、Hero 位置/手牌/公共牌、后手、净变化、结果、最终底池、完整动作路径；AI 决策单独保存 action/preset/reason/street/位置/token/费用/模型/cache/fallback。
+- **首页**：资金曲线（按手牌净变化累计）、Hero 的 VPIP/PFR/3-bet/激进度、胜率、手牌数、AI 决策数、累计 token、估算费用（CNY）、实时日志（最新日志文件末尾最多 1MB，前端 1.5s 轮询）。
+- **历史对局**：每页最多 20 手；表头含 ID、时间、位置、手牌、公共牌、最后一次行动（含 Hero 最后行动）、行动 EV、盈亏、AI 决策数、底池；点击弹窗展示全部玩家逐街动作路径和该手 AI 决策理由。筛选支持盈亏、日期、位置、手牌/公共牌搜索。
+- **行动 EV**：当前没有 solver/equity 数据源，按确认结果先保留列并显示 `N/A`，不伪造数值。
+- **设置**：厂商 DeepSeek/Qwen、模型（`POST /api/models` 用 API Key 实时请求厂商列表，失败/不支持时回退内置列表）、API Key、超时、输出长度、思考深度、系统提示词编辑保存。DeepSeek 思考深度映射为 `deepseek-reasoner`，Qwen 映射为请求体 `enable_thinking`。设置保存到 SQLite，**下次启动 Bot 生效**；API Key 只在设置接口返回脱敏值。提示词仍写回 `sohoo/prompts/gto_system_prompt.md`。
+- **AI 用量**：`Decision` 增加 token/provider/model/cached/fallback/cost 元数据；AI 请求解析 `usage`；cache 命中 token 记为 0；Bot 执行决策时写入 `ai_decisions`。费用按 `sohoo/pricing.py` 中可编辑的内置 CNY 单价表估算，仅供参考。
+- **数据迁移**：`./bin/sohoo migrate --delete` 导入全部旧 `history_*_hands.csv` / `_actions.csv`，校验后删除 CSV/Markdown 对局文件。本次实际迁移 19 个会话、231 手牌、3006 个动作；按确认未回填旧日志里的 AI 决策/token，因此旧手牌的 AI 决策数/token/费用为 0。旧 `.log` 和调试帧保留。
+- **记录变更**：`history.py` 不再创建任何 CSV/Markdown；新数据全部直接写 SQLite。旧 CSV/Markdown 对局数据已删除；说明文档和提示词文件仍保留。
+- **历史数据质量提示**：迁移保留 CSV 原值，未擅自清洗；例如手牌 #89（`hero_net=+699,955,000`，最终底池 225,000）和 #216（`hero_net=-47,045,000`）存在明显的后手/OCR 异常，会把累计盈亏与资金曲线放大。Web 目前原样展示，后续如需可增加异常手牌标记或剔除开关。
+- **测试**：运行 `python3 -m unittest discover -s tests -v`；当前共 60 项通过。

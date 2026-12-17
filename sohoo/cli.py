@@ -16,15 +16,12 @@ import os
 import sys
 import time
 
-from .ai_advisor import (
-    AIConfig,
-    DEFAULT_API_KEY_ENV,
-    DEFAULT_BASE_URL,
-    DEFAULT_MODEL,
-    DEFAULT_PROMPT_PATH,
-)
+from .ai_advisor import AIDecisionError, DEFAULT_PROMPT_PATH
 from .bot import Bot
+from .config import resolve_ai_config
+from .db import SohoDB, default_db_path
 from .ocr import parse_amount_text
+from .providers import PROVIDERS
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -43,25 +40,36 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=None, help="RNG seed for reproducible random choices")
     parser.add_argument("--max-minutes", type=float, default=30.0, help="global watchdog (default: 30)")
     parser.add_argument(
+        "--db",
+        default=None,
+        help="SQLite database path (default: ./data/sohoo.db)",
+    )
+    parser.add_argument(
         "--decision",
         choices=["ai"],
         default="ai",
         help="decision backend (AI only; OpenSpiel was removed in v0.3; flag kept for compatibility)",
     )
     parser.add_argument(
+        "--ai-provider",
+        choices=sorted(PROVIDERS),
+        default=None,
+        help="LLM provider (default: value saved in web settings, else deepseek)",
+    )
+    parser.add_argument(
         "--ai-model",
-        default=DEFAULT_MODEL,
-        help=f"AI model name (default: {DEFAULT_MODEL})",
+        default=None,
+        help="AI model name (default: value saved in web settings, else provider default)",
     )
     parser.add_argument(
         "--ai-base-url",
-        default=DEFAULT_BASE_URL,
-        help=f"OpenAI-compatible API base URL (default: {DEFAULT_BASE_URL})",
+        default=None,
+        help="OpenAI-compatible API base URL (default: provider default or saved settings)",
     )
     parser.add_argument(
         "--ai-api-key-env",
-        default=DEFAULT_API_KEY_ENV,
-        help=f"environment variable holding the API key (default: {DEFAULT_API_KEY_ENV})",
+        default=None,
+        help="environment variable holding the API key (fallback when no key is saved)",
     )
     parser.add_argument(
         "--ai-prompt",
@@ -71,8 +79,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ai-timeout",
         type=float,
-        default=4.5,
-        help="AI HTTP timeout in seconds (default: 4.5)",
+        default=None,
+        help="AI HTTP timeout in seconds (default: saved settings or 4.5)",
     )
     parser.add_argument(
         "--ai-temperature",
@@ -83,14 +91,45 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ai-max-tokens",
         type=int,
-        default=128,
-        help="AI maximum output tokens (default: 128; action + short reason)",
+        default=None,
+        help="AI maximum output tokens (default: saved settings or 128)",
     )
     parser.add_argument(
         "--ai-cache-seconds",
         type=float,
         default=8.0,
         help="reuse an identical AI state for this many seconds (0 disables; default: 8)",
+    )
+    return parser
+
+
+def build_web_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sohoo web",
+        description="Launch the local data dashboard and settings console.",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8765, help="port (default: 8765)")
+    parser.add_argument("--db", default=None, help="SQLite database path (default: ./data/sohoo.db)")
+    parser.add_argument(
+        "--logs-dir",
+        default=None,
+        help="log directory for the live log window (default: ./logs)",
+    )
+    return parser
+
+
+def build_migrate_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sohoo migrate",
+        description="Import old history CSV/Markdown files into SQLite.",
+    )
+    parser.add_argument("--db", default=None, help="SQLite database path (default: ./data/sohoo.db)")
+    parser.add_argument("--logs-dir", default=None, help="legacy history directory (default: ./logs)")
+    parser.add_argument(
+        "--delete",
+        action="store_true",
+        help="delete legacy history CSV/Markdown files after a successful migration",
     )
     return parser
 
@@ -127,8 +166,34 @@ def setup_logging(debug: bool = False) -> str:
 
 
 def main(argv=None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "web":
+        from .web import run_web
+
+        args = build_web_parser().parse_args(raw_argv[1:])
+        return run_web(
+            host=args.host,
+            port=args.port,
+            db_path=args.db or default_db_path(),
+            logs_dir=args.logs_dir,
+        )
+    if raw_argv and raw_argv[0] == "migrate":
+        args = build_migrate_parser().parse_args(raw_argv[1:])
+        logs_dir = args.logs_dir or os.path.join(os.getcwd(), "logs")
+        with SohoDB(args.db or default_db_path()) as db:
+            summary = db.migrate_legacy(logs_dir)
+            deleted = db.delete_legacy_files(logs_dir) if args.delete else []
+        print(
+            "migrated "
+            f"{summary['sessions']} sessions, {summary['hands']} hands, {summary['actions']} actions; "
+            f"skipped={summary['skipped_sessions']}; deleted={len(deleted)} legacy files"
+        )
+        if summary["skipped_sessions"]:
+            print("note: some legacy sessions already existed in the database and were skipped")
+        return 0
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     if args.hands <= 0:
         print("error: -h/--hands must be positive", file=sys.stderr)
         return 2
@@ -143,35 +208,50 @@ def main(argv=None) -> int:
     debug_dir = None
     if args.debug:
         debug_dir = os.path.join(os.getcwd(), "logs", "debug_" + time.strftime("%Y%m%d_%H%M%S"))
-    if args.ai_timeout <= 0:
+    if args.ai_timeout is not None and args.ai_timeout <= 0:
         print("error: --ai-timeout must be positive", file=sys.stderr)
         return 2
-    if args.ai_max_tokens <= 0:
+    if args.ai_max_tokens is not None and args.ai_max_tokens <= 0:
         print("error: --ai-max-tokens must be positive", file=sys.stderr)
         return 2
     if args.ai_cache_seconds < 0:
         print("error: --ai-cache-seconds must be non-negative", file=sys.stderr)
         return 2
-    if not os.environ.get(args.ai_api_key_env, "").strip():
-        print(
-            f"error: AI decision requires the API key in environment variable {args.ai_api_key_env}",
-            file=sys.stderr,
-        )
-        return 2
     prompt_path = args.ai_prompt or DEFAULT_PROMPT_PATH
     if not os.path.isfile(prompt_path):
         print(f"error: AI system prompt file not found: {prompt_path}", file=sys.stderr)
         return 2
-    ai_config = AIConfig(
-        api_key_env=args.ai_api_key_env,
-        base_url=args.ai_base_url,
-        model=args.ai_model,
-        prompt_path=prompt_path,
-        timeout=args.ai_timeout,
-        temperature=args.ai_temperature,
-        max_tokens=args.ai_max_tokens,
-        cache_seconds=args.ai_cache_seconds,
-    )
+    try:
+        ai_config = resolve_ai_config(
+            args.db,
+            provider=args.ai_provider,
+            model=args.ai_model,
+            base_url=args.ai_base_url,
+            api_key_env=args.ai_api_key_env,
+            timeout=args.ai_timeout,
+            max_tokens=args.ai_max_tokens,
+            prompt_path=prompt_path,
+            temperature=args.ai_temperature,
+            cache_seconds=args.ai_cache_seconds,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if ai_config.timeout <= 0:
+        print("error: --ai-timeout must be positive", file=sys.stderr)
+        return 2
+    if ai_config.max_tokens <= 0:
+        print("error: --ai-max-tokens must be positive", file=sys.stderr)
+        return 2
+    try:
+        ai_config.api_key()
+    except AIDecisionError:
+        print(
+            "error: AI decision requires an API key in the web settings database "
+            f"or environment variable {ai_config.api_key_env}",
+            file=sys.stderr,
+        )
+        return 2
     bot = Bot(
         level_bb=level_bb,
         hands=args.hands,
@@ -183,6 +263,7 @@ def main(argv=None) -> int:
         seed=args.seed,
         max_minutes=args.max_minutes,
         ai_config=ai_config,
+        db_path=args.db,
     )
     ok = False
     try:

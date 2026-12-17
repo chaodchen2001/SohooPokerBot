@@ -15,6 +15,7 @@ import objc
 from .ai_advisor import AIConfig, AIDecisionAdvisor
 from .cards import Card, CardRecognizer
 from .decision import Decision, DecisionEngine, PRESETS
+from .db import default_db_path
 from .history import HandHistory
 from .mirror import Mirror
 from .ocr import OCR, TextItem, compact, joined_text
@@ -114,7 +115,7 @@ class Bot:
         seed: Optional[int] = None,
         max_minutes: float = 30.0,
         ai_config: Optional[AIConfig] = None,
-        history_dir: Optional[str] = None,
+        db_path: Optional[str] = None,
         history_stem: Optional[str] = None,
     ):
         self.level_bb = int(level_bb)
@@ -140,10 +141,8 @@ class Bot:
             self.switch_min_hands, self.switch_max_hands
         )
         self.last_switch_hand = 0
-        self.history = HandHistory(
-            history_dir or os.path.join(os.getcwd(), "logs"),
-            history_stem,
-        )
+        self.db_path = db_path or default_db_path()
+        self.history = HandHistory(self.db_path, history_stem)
         self.clicker = SpatialClicker(seed=seed)
         self.social = SocialManager(enabled=social, seed=seed)
         self.entropy_enabled = entropy
@@ -403,10 +402,9 @@ class Bot:
         )
         self._log(
             logging.INFO,
-            "history files: report=%s actions=%s hands=%s",
-            self.history.report_path,
-            self.history.actions_path,
-            self.history.hands_path,
+            "history database: %s (session=%s)",
+            self.history.db_path,
+            self.history.stem,
         )
         self._log(
             logging.INFO,
@@ -1103,6 +1101,7 @@ class Bot:
                 "check_call" if bar.call_kind == "check" else "fold",
                 None,
                 "AI decision failed; safe fallback",
+                fallback=True,
             )
         # The strategy speaks in fold / check-or-call / raise terms.  Clamp it
         # to the buttons the game actually offers and forbid folding when a
@@ -1115,6 +1114,23 @@ class Bot:
             decision.preset,
             f" reason={decision.reason}" if decision.reason else "",
         )
+
+        if not self.dry_run:
+            street = {0: "preflop", 3: "flop", 4: "turn", 5: "river"}.get(
+                len(board_cards), "unknown"
+            )
+            pot_odds = None
+            if call_amount and call_amount > 0 and pot is not None and pot > 0:
+                pot_odds = float(call_amount) / (float(pot) + float(call_amount))
+            self.history.record_decision(
+                decision,
+                street=street,
+                position=positions.my_position,
+                opponents=opp,
+                call_amount=call_amount,
+                pot=pot,
+                pot_odds=pot_odds,
+            )
 
         if self.dry_run:
             self._log(logging.INFO, "DRY-RUN would execute %s", decision.action)
