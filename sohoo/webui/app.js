@@ -272,7 +272,7 @@ window.dashboard = function () {
     apiKeyPlaceholder() {
       const key = this.settings.api_keys && this.settings.api_keys[this.settings.provider];
       return this.settings.has_api_key && this.settings.has_api_key[this.settings.provider]
-        ? '已保存 ' + key + '；留空不修改'
+        ? '留空保留当前 Key'
         : '输入 API Key';
     },
 

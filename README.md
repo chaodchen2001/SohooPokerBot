@@ -20,6 +20,22 @@ SohooPokerBot 是一个运行在 macOS 上的本地自动化工具：通过 **iP
 - 同一数据库下防止两个 Bot 同时启动，避免争抢同一个 iPhone 镜像窗口。
 - 自动切桌、随机闲聊/表情、随机空闲点击等稳定性功能。
 
+## 界面展示
+
+以下截图使用合成演示数据，用来展示首页、历史对局和设置页；不是真实账号数据。
+
+### 首页
+
+![首页：资金曲线、Hero 数据、AI 用量、Bot 状态和实时日志](docs/images/dashboard-home.jpg)
+
+### 历史对局
+
+![历史对局：游戏级别、牌面图、行动/盈亏和筛选](docs/images/dashboard-history.jpg)
+
+### 设置
+
+![设置：DeepSeek/Qwen、模型、API Key 和系统提示词](docs/images/dashboard-settings.jpg)
+
 ## 环境要求
 
 ### 必需
@@ -235,6 +251,7 @@ caffeinate -dimsu ./bin/sohoo -l 60k/120k -h 20
 ├── scripts/
 │   ├── generate_card_svgs.py # 生成 52 张 SVG 牌
 │   └── build_templates.py    # 重建 OCR 模板（需参考截图）
+├── docs/images/              # README 界面截图
 ├── tests/                    # 离线单元测试
 ├── requirements.txt
 └── pyproject.toml
