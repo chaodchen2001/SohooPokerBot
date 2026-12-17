@@ -44,7 +44,7 @@ export MY_DS_APIKEY="你的 DeepSeek API Key"
 #   --ai-base-url URL                默认 https://api.deepseek.com
 #   --ai-prompt FILE                 可编辑系统提示词
 #   --ai-timeout / --ai-temperature / --ai-max-tokens / --ai-cache-seconds
-#                                    --ai-max-tokens 默认仅 64
+#                                    --ai-max-tokens 默认 128（action + 简短 reason）
 # 已移除：-a/--aggression、--no-ai-fallback、--decision open_spiel
 ```
 
@@ -52,7 +52,7 @@ export MY_DS_APIKEY="你的 DeepSeek API Key"
 
 ### v0.3 运行说明
 
-- **AI 唯一后端**：每次决策只要求 AI 返回执行结果，默认 `{"action":"fold|check_call|raise","preset":"...|null"}`；解释、equity/reason 等字段不再请求。AI 请求失败时由自动化层执行安全过牌/弃牌，不再回退 OpenSpiel。
+- **AI 唯一后端**：每次决策要求 AI 返回 `action`、`preset` 和一句简短的 `reason`（例如 `{"action":"fold","reason":"..."}`）；reason 只用于日志复盘，不参与执行。equity/share/pot_odds 等字段不再请求。AI 请求失败时由自动化层执行安全过牌/弃牌，不再回退 OpenSpiel。
 - **AI 行动历史**：每次 AI 决策的 state 都附带当前手牌 `action_history`，包含从翻前到当前决策前的全部已观察行动，每条含街、座位/位置、是否 Hero、动作、原始动作、金额、后手、底池。本手内不截断；下一手牌开始自动清空，不把上一手行动带入下一手。
 - **手牌记录**：每手结束自动写入 `logs/history_<时间>_actions.csv`（所有玩家逐动作）、`logs/history_<时间>_hands.csv`（Hero 桌面后手/本手净变化/累计净变化）和 `logs/history_<时间>.md`（可读复盘）。运行日志会打印三个路径。动作金额由后手变化推断，受 OCR、牌桌费用/奖池影响可能是近似值；超时自动弃牌等隐藏动作可能不可见；切换牌桌时桌面后手可能重置，资金曲线是桌面后手曲线，不等于账户余额曲线。
 - **自动切桌**：达到随机 30–50 手间隔后，在每个手牌结束检查一次；当 Hero 后手低于 `2 × 最大带入` 时，使用牌桌菜单的 `切換牌桌` 继续游戏。带入从选择牌桌界面的 `最小/最大 買入` 解析，假设当前勾选 `最大買入`。
@@ -117,7 +117,7 @@ sohoo -l 60k -h 100 -a tight
 
 
 ### v0.2
-> 历史版本说明。v0.3 已彻底移除 OpenSpiel；当前 AI 只返回 `action`/`preset`，不再请求 equity/reason 等字段，也不再回退 OpenSpiel。以下 v0.2 段落仅作历史记录。
+> 历史版本说明。v0.3 已彻底移除 OpenSpiel；当前 AI 返回 `action`/`preset`/简短 `reason`，不再请求 equity/share/pot_odds 等字段，也不再回退 OpenSpiel。以下 v0.2 段落仅作历史记录。
 
 我认为OpenSpiel策略过于鱼了；我打算把决策系统换成 AI决策；OpenSpiel可以保留，新增一个命令行参数可以让我把决策系统切换到ai决策；把ai决策和OpenSpiel决策模块化，默认使用DeepSeek的API接口，然后我将在环境变量中定义APIkey，唯一注意的点可能是在提示词中和AI约定好输入输出格式，因为当前的策略是按照OpenSpiel的输出格式设计的，那这一块尽量不要改，让AI的决策输出跟OpenSpiel一样就行了，然后让AI尽量按照GTO的打法进行决策，给AI的系统提示词设置为项目路径下的文件，我可以不用改代码就能对AI的策略做出调整；此次开发任务暂没有真机测试环节，所以镜像中没有正在使用的iPhone；代码开发完成后告诉我即可；另外开发之前使用git工具对当前版本做一下本地的commit；以便将来随时可以回滚到当前v0.1版本；
 
@@ -147,7 +147,7 @@ sohoo -l 60k -h 100 -a tight
 
 #### v0.3 实现说明
 - **OpenSpiel 移除**：删除 `sohoo/advisor.py`、`sohoo/engines.py`；从依赖中移除 OpenSpiel；移除 `-a/--aggression`、`--no-ai-fallback` 及 `--decision open_spiel`。AI 成为唯一引擎；`--decision ai` 作为 v0.2 兼容参数保留。
-- **最小 AI 输出**：提示词只要求 `action` 和 raise 时的 `preset`；AI 请求不再要求 `equity/share/pot_odds/reason/opponents`；默认 `--ai-max-tokens 64`。AI 请求失败时由自动化层执行安全过牌/弃牌，不再回退 OpenSpiel。
+- **最小 AI 输出**：v0.3 起初只要求 `action` 和 raise 时的 `preset`；v0.3.8 起恢复一句简短 `reason` 供日志复盘，仍然不要求 `equity/share/pot_odds/opponents`；默认 `--ai-max-tokens 128`。AI 请求失败时由自动化层执行安全过牌/弃牌，不再回退 OpenSpiel。
 - **能耗/速度**：截图改为进程内 Quartz 窗口捕获，不再逐帧启动 `screencapture`；Vision OCR 直接使用内存 JPEG，避免临时 PNG 文件；只在手牌开始时运行 2x 高分辨率座位识别；窗口信息缓存、点击激活优先使用 Cocoa。实测运行期间没有新的 `screencapture` 进程；系统已有的 `systemstatusd` 高 CPU 是屏幕捕获旧问题，需要在系统层面重启该守护进程/重启 Mac 才会恢复。
 - **手牌记录**：`history.py` 逐帧读取座位动作标签、后手和底池，按牌桌行动顺序写入每手从 UTG 开始的动作路径；输出三个文件：`logs/history_<时间>_actions.csv`、`logs/history_<时间>_hands.csv`、`logs/history_<时间>.md`。包含 Hero 桌面后手/本手净变化/累计净变化的资金曲线、公共牌、初始后手和每个动作的后手/底池。只记录屏幕可见动作，超时自动弃牌等隐藏动作可能缺失；金额由后手变化推断，可能受 OCR、费用和奖池影响；切换牌桌时桌面后手会重置，因此资金曲线是桌面后手曲线，不是账户总余额曲线。
 - **自动切桌**：随机间隔 30–50 手（`switch_interval`）；达到间隔后每个手牌结束检查，Hero 后手低于 `2 × 最大带入` 时打开返回菜单并点击 `切換牌桌`。带入从选桌界面 `最小/最大 買入` 解析，假设勾选 `最大買入`；实际牌桌返回按钮在左上角，新牌桌出现座位提示时自动入座。`切換牌桌` 的完整流程已用真机镜像自测（强制间隔 1 手）：返回菜单 → 切換牌桌 → 新桌座位提示 → 入座 → 继续下一手。
@@ -192,3 +192,9 @@ sohoo -l 60k -h 100 -a tight
 - **频率**：从固定 `10–18s` 改为随机分段延迟：70% 约 12–24s、22% 约 28–48s、8% 约 60–120s；避免固定节奏。
 - **位置**：idle 点仍限制在 6 个 `SAFE_IDLE_RECTS` 内，但坐标改为均匀随机，并从 24 个候选中的熵最高 4 个里随机选择，不再总是取唯一最大熵点，减少重复路径和固定位置感。
 - **测试**：离线测试增至 **48 项全部通过**；新增 idle 延迟分布和 idle 点安全区域/变化性回归测试。
+
+#### v0.3.8 AI 简短决策解释
+- **输出格式**：AI 每次返回 `action`、raise 时的 `preset`，以及必填的 `reason`；`reason` 为一句话中文，最多约 30 个汉字，只说明最关键的理由，不输出长篇思考过程或额外字段。
+- **解析与日志**：`_parse_decision()` 保留 `reason`（超过 60 字符会截断防日志过长），仍容错缺失/非字符串 reason；Bot 原有 `DECISION: ... reason=...` INFO 日志即可看到每次决策解释。`equity/share/pot_odds` 等字段继续忽略。
+- **Token**：`--ai-max-tokens` 默认从 64 调整为 128，给简短中文解释留出 JSON 输出空间。
+- **测试**：离线测试增至 **50 项全部通过**；新增/更新 reason 保留、缺失/非字符串容错、长 reason 截断、max_tokens 默认值测试。

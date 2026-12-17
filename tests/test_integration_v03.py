@@ -18,7 +18,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(args.decision, "ai")
         self.assertEqual(args.ai_api_key_env, "MY_DS_APIKEY")
         self.assertEqual(args.ai_model, "deepseek-chat")
-        self.assertEqual(args.ai_max_tokens, 64)
+        self.assertEqual(args.ai_max_tokens, 128)
         self.assertFalse(hasattr(args, "no_ai_fallback"))
         self.assertFalse(hasattr(args, "aggression"))
 

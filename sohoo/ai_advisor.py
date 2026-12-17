@@ -1,9 +1,9 @@
 """Minimal AI decision engine using DeepSeek's OpenAI-compatible chat API.
 
-The model only needs to return the executable action and (for a raise) one of
-the game's bet presets.  Larger reasoning fields are not requested, keeping
-the response small and the decision fast.  All strategy text lives in the
-editable system-prompt file.
+The model returns the executable action, one of the game's bet presets for a
+raise, and a short human-readable reason.  The reason is only for logging and
+review; larger fields (equity, share, pot odds, opponents) are not requested.
+All strategy text lives in the editable system-prompt file.
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ class AIConfig:
     prompt_path: Optional[str] = None
     timeout: float = 4.5
     temperature: float = 0.2
-    max_tokens: int = 64
+    max_tokens: int = 128
     cache_seconds: float = 8.0
 
     def resolved_prompt_path(self) -> str:
@@ -271,7 +271,7 @@ class AIDecisionAdvisor:
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "sohoo/0.3.7",
+                "User-Agent": "sohoo/0.3.8",
             },
             method="POST",
         )
@@ -396,6 +396,16 @@ class AIDecisionAdvisor:
             raise AIDecisionError(f"AI returned invalid raise preset: {value!r}")
         return normalized
 
+    @staticmethod
+    def _normalize_reason(value: Any) -> str:
+        """Keep the model's short rationale readable and bounded for logs."""
+        if not isinstance(value, str):
+            return ""
+        text = " ".join(value.split()).strip()
+        if len(text) > 60:
+            text = text[:59].rstrip("，,。.;； ") + "…"
+        return text
+
     def _parse_decision(self, content: str, state: Dict[str, Any]) -> Decision:
         obj = self._extract_json(content)
         action = self._normalize_action(obj.get("action"))
@@ -410,4 +420,5 @@ class AIDecisionAdvisor:
                 raise AIDecisionError("AI chose raise while can_raise is false")
         elif action == "check_call" and available and not ({"check", "call"} & available):
             raise AIDecisionError("AI chose check_call but neither check nor call is available")
-        return Decision(action, preset, "")
+        reason = self._normalize_reason(obj.get("reason"))
+        return Decision(action, preset, reason)

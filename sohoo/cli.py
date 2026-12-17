@@ -83,8 +83,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ai-max-tokens",
         type=int,
-        default=64,
-        help="AI maximum output tokens (default: 64; minimal JSON only)",
+        default=128,
+        help="AI maximum output tokens (default: 128; action + short reason)",
     )
     parser.add_argument(
         "--ai-cache-seconds",

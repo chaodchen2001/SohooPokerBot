@@ -36,7 +36,7 @@ class AIAdvisorTests(unittest.TestCase):
         self.request_count = 0
         self.last_request = None
         self.response_content = json.dumps(
-            {"action": "raise", "preset": "1/2底池"}
+            {"action": "raise", "preset": "1/2底池", "reason": "测试解释"}
         )
         self.http_status = 200
 
@@ -83,7 +83,7 @@ class AIAdvisorTests(unittest.TestCase):
             model="test-model",
             timeout=2.0,
             temperature=0.0,
-            max_tokens=64,
+            max_tokens=128,
             cache_seconds=30.0,
         )
         self.engine = AIDecisionAdvisor(self.config)
@@ -130,12 +130,12 @@ class AIAdvisorTests(unittest.TestCase):
         decision = self._call()
         self.assertEqual(decision.action, "raise")
         self.assertEqual(decision.preset, "1/2底池")
-        self.assertEqual(decision.reason, "")
+        self.assertEqual(decision.reason, "测试解释")
         self.assertEqual(self.request_count, 1)
         self.assertEqual(self.last_request["path"], "/chat/completions")
         self.assertEqual(self.last_request["authorization"], "Bearer test-key")
         self.assertEqual(self.last_request["body"]["model"], "test-model")
-        self.assertEqual(self.last_request["body"]["max_tokens"], 64)
+        self.assertEqual(self.last_request["body"]["max_tokens"], 128)
         messages = self.last_request["body"]["messages"]
         self.assertEqual(messages[0]["role"], "system")
         self.assertIn("GTO", messages[0]["content"])
@@ -158,19 +158,35 @@ class AIAdvisorTests(unittest.TestCase):
         self.assertEqual(decision.action, "raise")
         self.assertEqual(decision.preset, "1/2底池")
 
-    def test_extra_fields_are_ignored(self):
+    def test_extra_fields_are_ignored_but_reason_is_kept(self):
         self.response_content = json.dumps(
             {
                 "action": "raise",
                 "preset": "全底池",
-                "reason": "a long explanation that is deliberately ignored",
+                "reason": "a concise explanation",
                 "equity": 0.9,
             }
         )
         decision = self._call()
         self.assertEqual(decision.action, "raise")
         self.assertEqual(decision.preset, "全底池")
-        self.assertEqual(decision.reason, "")
+        self.assertEqual(decision.reason, "a concise explanation")
+
+    def test_missing_or_non_string_reason_is_empty(self):
+        self.engine.config.cache_seconds = 0.0
+        self.response_content = json.dumps({"action": "fold"})
+        self.assertEqual(self._call().reason, "")
+        self.response_content = json.dumps({"action": "fold", "reason": ["bad"]})
+        self.assertEqual(self._call().reason, "")
+
+    def test_long_reason_is_truncated(self):
+        self.engine.config.cache_seconds = 0.0
+        self.response_content = json.dumps(
+            {"action": "fold", "reason": "很长的解释" * 30}
+        )
+        decision = self._call()
+        self.assertEqual(len(decision.reason), 60)
+        self.assertTrue(decision.reason.endswith("…"))
 
     def test_invalid_response_raises(self):
         self.response_content = "not a json object"
@@ -203,7 +219,7 @@ class AIAdvisorTests(unittest.TestCase):
     def test_default_api_key_env_and_model_and_max_tokens(self):
         self.assertEqual(DEFAULT_API_KEY_ENV, "MY_DS_APIKEY")
         self.assertEqual(DEFAULT_MODEL, "deepseek-chat")
-        self.assertEqual(AIConfig().max_tokens, 64)
+        self.assertEqual(AIConfig().max_tokens, 128)
 
 
 if __name__ == "__main__":
