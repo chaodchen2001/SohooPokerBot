@@ -6,7 +6,9 @@ build-backend = "setuptools.build_meta"
 name = "sohoo"
 version = "0.4.2"
 description = "Stability-test automation for the iPhone game 竞技联盟德州扑克"
+readme = "README.md"
 requires-python = ">=3.9"
+authors = [{name = "chaodchen2001"}]
 dependencies = [
     "numpy>=1.23",
     "scipy>=1.9",
@@ -24,3 +26,6 @@ include = ["sohoo*"]
 
 [tool.setuptools.package-data]
 sohoo = ["templates/*.npz", "templates/*.png", "prompts/*.md", "webui/*.html", "webui/*.js", "webui/*.css", "webui/vendor/*.js", "webui/cards/*.svg"]
+
+[project.urls]
+Repository = "https://github.com/chaodchen2001/SohooPokerBot"

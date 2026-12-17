@@ -7,3 +7,10 @@ __pycache__/
 venv/
 
 data/
+.env
+chatToAi.md
+temp/
+scripts/assets/
+*.db
+*.sqlite3
+*.log
