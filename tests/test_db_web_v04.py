@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sohoo.config import resolve_ai_config
-from sohoo.db import SohoDB
+from sohoo.db import SohoDB, format_game_level
 from sohoo.decision import Decision
 from sohoo.providers import effective_model
 from sohoo.web import SohooHandler, SohooHTTPServer
@@ -111,9 +111,11 @@ class DBV04Tests(unittest.TestCase):
             hands = db.list_hands()
             item = hands["items"][0]
             self.assertEqual(item["action_ev"], None)
+            self.assertEqual(item["game_level"], "10k/20k")
             self.assertEqual(item["ai_decision_count"], 1)
             self.assertEqual(item["last_action"]["seat"], "BL")
             detail = db.get_hand(item["id"])
+            self.assertEqual(detail["game_level"], "10k/20k")
             self.assertEqual(len(detail["actions"]), 4)
             self.assertEqual(detail["ai_decisions"][0]["reason"], "测试理由")
 
@@ -134,6 +136,26 @@ class DBV04Tests(unittest.TestCase):
         self.assertTrue(config.thinking)
         self.assertEqual(effective_model("deepseek", "deepseek-chat", True), "deepseek-reasoner")
         self.assertEqual(effective_model("qwen", "qwen-plus", True), "qwen-plus")
+
+    def test_game_level_formatting(self):
+        self.assertEqual(format_game_level(20000), "10k/20k")
+        self.assertEqual(format_game_level(60000), "30k/60k")
+        self.assertEqual(format_game_level(120000), "60k/120k")
+        self.assertEqual(format_game_level(150000), "75k/150k")
+        self.assertEqual(format_game_level(1500000), "750k/1.5m")
+        self.assertEqual(format_game_level(None), "")
+
+    def test_existing_database_backfills_game_level(self):
+        import sqlite3
+        with SohoDB(self.db_path) as db:
+            session = db.ensure_session("old", "2026-01-01T00:00:00+08:00")
+            db.create_hand(session, 1, "2026-01-01T00:00:00+08:00", 120000, 1000000, "As Ks")
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("ALTER TABLE hands DROP COLUMN game_level")
+            conn.commit()
+        with SohoDB(self.db_path) as db:
+            row = db.conn.execute("SELECT game_level FROM hands").fetchone()
+            self.assertEqual(row["game_level"], "60k/120k")
 
     def test_bot_runtime_status_lifecycle_and_stale_detection(self):
         with SohoDB(self.db_path) as db:
@@ -190,6 +212,7 @@ class DBV04Tests(unittest.TestCase):
             self.assertEqual(summary["hands"], 1)
             self.assertEqual(summary["actions"], 2)
             self.assertEqual(db.overview()["totals"]["hands"], 1)
+            self.assertEqual(db.list_hands()["items"][0]["game_level"], "10k/20k")
             # idempotent
             again = db.migrate_legacy(logs)
             self.assertEqual(again["skipped_sessions"], 1)

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .db import SohoDB
+from .db import SohoDB, format_game_level
 from .positions import HERO_SEAT, SEAT_ORDER, TablePositions
 
 LOG = logging.getLogger("sohoo.history")
@@ -244,6 +244,7 @@ class HandHistory:
             record.hero_cards,
             record.hero_position or (positions.my_position if positions is not None else None),
             self._positions_summary(record, positions),
+            game_level=format_game_level(record.big_blind),
         )
         LOG.info("history: hand %d started", record.number)
 

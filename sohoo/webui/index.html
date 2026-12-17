@@ -186,6 +186,7 @@
               <thead>
                 <tr>
                   <th>ID</th>
+                  <th>游戏级别</th>
                   <th>时间</th>
                   <th>位置</th>
                   <th>手牌</th>
@@ -201,6 +202,7 @@
                 <template x-for="hand in hands" :key="hand.id">
                   <tr @click="openHand(hand.id)" class="clickable">
                     <td><span class="id-chip" x-text="'#' + hand.id"></span></td>
+                    <td><span class="level-chip" x-text="hand.game_level || '—'"></span></td>
                     <td class="time" x-text="fmtTime(hand.started_at)"></td>
                     <td><span class="pos" x-text="hand.hero_position || '—'"></span></td>
                     <td class="card-cell"><div class="card-row" x-html="cardHtml(hand.hero_cards, 'sm')"></div></td>
@@ -216,7 +218,7 @@
                   </tr>
                 </template>
                 <tr x-show="!loading && hands.length === 0">
-                  <td colspan="10" class="empty">没有符合条件的牌局</td>
+                  <td colspan="11" class="empty">没有符合条件的牌局</td>
                 </tr>
               </tbody>
             </table>
@@ -329,6 +331,7 @@
             <h2 class="modal-hand">
               <span class="card-row" x-html="cardHtml(detail.hero_cards, 'md')"></span>
               <span class="modal-pos" x-text="'· ' + (detail.hero_position || '?')"></span>
+              <span class="modal-level" x-text="detail.game_level || ''"></span>
             </h2>
           </div>
           <button class="icon-btn" @click="closeDetail()">✕</button>

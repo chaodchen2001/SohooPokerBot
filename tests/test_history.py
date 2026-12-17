@@ -145,6 +145,7 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(len(hands), 1)
         self.assertEqual(hands[0]["session_hand"], 1)
         self.assertEqual(hands[0]["hero_position"], "SB")
+        self.assertEqual(hands[0]["game_level"], "10k/20k")
         self.assertEqual(hands[0]["buy_in"], 2400000.0)
         self.assertEqual(hands[0]["action_count"], 8)
 

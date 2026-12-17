@@ -167,6 +167,7 @@ tr.clickable:hover { background: rgba(138, 103, 255, 0.08); }
 .card-unknown { color: var(--muted-2); font-size: 12px; }
 .time { color: var(--muted); font-size: 12px; }
 .pos { display: inline-flex; padding: 3px 8px; border-radius: 6px; background: rgba(138, 103, 255, 0.13); color: var(--violet-2); font-size: 11px; }
+.level-chip { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .subline { color: var(--muted-2); font-size: 11px; margin-top: 4px; }
 .na { color: var(--muted-2); }
 .empty { text-align: center; color: var(--muted); padding: 45px 15px; }
@@ -198,6 +199,7 @@ tr.clickable:hover { background: rgba(138, 103, 255, 0.08); }
 .modal-head h2.modal-hand { display: flex; align-items: center; gap: 6px; }
 .modal-head .modal-hand .card-row { gap: 4px; }
 .modal-head .modal-pos { color: var(--gold); font-size: 18px; margin-left: 4px; }
+.modal-head .modal-level { color: var(--muted); font-size: 12px; margin-left: 2px; padding: 3px 7px; border: 1px solid var(--border); border-radius: 6px; }
 .eyebrow { color: var(--gold); font-size: 11px; letter-spacing: .13em; }
 .icon-btn { border: 1px solid var(--border); background: rgba(255,255,255,.04); color: var(--muted); width: 36px; height: 36px; border-radius: 10px; font-size: 15px; }
 .icon-btn:hover { color: #fff; }

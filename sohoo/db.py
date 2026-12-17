@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS hands (
     started_at TEXT,
     ended_at TEXT,
     big_blind REAL,
+    game_level TEXT,
     buy_in REAL,
     hero_position TEXT,
     hero_cards TEXT,
@@ -159,6 +160,25 @@ def _str(value: Any) -> str:
     return "" if value is None else str(value)
 
 
+def _format_blind(value: float) -> str:
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:g}m"
+    if value >= 1_000:
+        return f"{value / 1_000:g}k"
+    return f"{value:g}"
+
+
+def format_game_level(big_blind: Any) -> str:
+    """Derive the game level label (small blind / big blind) from big blind.
+
+    Examples: 20000 -> ``10k/20k``, 120000 -> ``60k/120k``.
+    """
+    amount = _float_or_none(big_blind)
+    if amount is None or amount <= 0:
+        return ""
+    return f"{_format_blind(amount / 2)}/{_format_blind(amount)}"
+
+
 class SohoDB:
     """Thin SQLite wrapper used by the recorder, web console and migration."""
 
@@ -177,6 +197,7 @@ class SohoDB:
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        self._ensure_game_level_column()
         try:
             os.chmod(self.path, 0o600)
         except OSError:
@@ -193,6 +214,25 @@ class SohoDB:
             self.conn.close()
         except Exception:
             pass
+
+    def _ensure_game_level_column(self) -> None:
+        """Upgrade pre-v0.4.2 databases and backfill derived game levels."""
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(hands)")}
+        if "game_level" not in columns:
+            self.conn.execute("ALTER TABLE hands ADD COLUMN game_level TEXT")
+            self.conn.commit()
+        unknown = self.conn.execute(
+            "SELECT id, big_blind FROM hands WHERE game_level IS NULL OR game_level=''"
+        ).fetchall()
+        if unknown:
+            updates = [
+                (format_game_level(row["big_blind"]), int(row["id"]))
+                for row in unknown
+                if format_game_level(row["big_blind"])
+            ]
+            if updates:
+                self.conn.executemany("UPDATE hands SET game_level=? WHERE id=?", updates)
+                self.conn.commit()
 
     # ------------------------------------------------------------------ settings
     def get_setting(self, key: str, default: Any = None) -> Any:
@@ -358,15 +398,19 @@ class SohoDB:
         hero_position: Optional[str] = None,
         positions_summary: str = "",
         migrated: int = 0,
+        game_level: Optional[str] = None,
     ) -> int:
+        level = game_level or format_game_level(big_blind)
         cur = self.conn.execute(
-            "INSERT INTO hands(session_id, session_hand, started_at, big_blind, buy_in, "
-            "hero_cards, hero_position, positions_summary, migrated) VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO hands(session_id, session_hand, started_at, big_blind, game_level, "
+            "buy_in, hero_cards, hero_position, positions_summary, migrated) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
             (
                 session_id,
                 int(session_hand),
                 started_at,
                 big_blind,
+                level,
                 buy_in,
                 hero_cards,
                 hero_position,
@@ -807,15 +851,17 @@ class SohoDB:
                         continue
                     hcur = self.conn.execute(
                         "INSERT INTO hands(session_id, session_hand, started_at, ended_at, big_blind, "
-                        "buy_in, hero_position, hero_cards, board, hero_stack_start, hero_stack_end, "
-                        "hero_net, cumulative_net, hero_result, final_pot, action_count, "
-                        "positions_summary, migrated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
+                        "game_level, buy_in, hero_position, hero_cards, board, hero_stack_start, "
+                        "hero_stack_end, hero_net, cumulative_net, hero_result, final_pot, "
+                        "action_count, positions_summary, migrated) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
                         (
                             session_id,
                             hand_no,
                             row.get("started_at") or "",
                             row.get("ended_at") or "",
                             _float_or_none(row.get("big_blind")),
+                            format_game_level(row.get("big_blind")),
                             _float_or_none(row.get("buy_in")),
                             row.get("hero_position") or None,
                             row.get("hero_cards") or "",
