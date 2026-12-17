@@ -181,3 +181,8 @@ sohoo -l 60k -h 100 -a tight
 - **修复**：改用 `memoryview(data)` 做零拷贝缓冲区视图，返回前仍用 `np.ascontiguousarray` 复制出独立 BGR 帧；不手动调用 `CGImageRelease`/`CFRelease`（PyObjC 管理包装对象，手动释放会 double-free 崩溃）。`CGWindowListCreateImage`/`CGDataProviderCopyData` 本身经隔离测试不会泄漏。
 - **验证**：修复后连续截图 100 帧 RSS 稳定在约 91MB；连续截图+OCR 60 帧 RSS 稳定在约 188MB，不再线性增长。新增回归测试验证截图走 buffer view 且不会调用 `bytes(data)`。
 - **测试**：离线测试增至 **46 项全部通过**。本轮未操作真机对局；如遇到进程被暂停，先强制结束 Python 再重启。
+
+#### v0.3.6 83 手复盘与剥削提示词
+- **83 手样本（第 84 手为空手）**：Hero 自己 VPIP 约 53%、PFR 约 35%，偏松且过于激进；位置分布约 CO 80%、BTN 69%、SB 67%、UTG 26%。重点问题包括：J9o 翻前 all-in（第 19 手）、转牌成顺却 check（第 65 手）、顶对 A 在多人过牌后连续 check（第 51/42 手）、用 87o 第二对和 ATo/A5o 的 A 高连续跟多街（第 48/56/44 手）、以及 T8s/J8o/72s/T5o/93o 等垃圾牌入池（第 63/72/35/49/58 手）。
+- **提示词更新**：加入本游戏 play-money 松弱池画像（VPIP 71%/PFR 16%/Limp 36%/3bet 12%/平均 5.6 人；翻后面对下注约 47% 弃牌、43% 跟注），并写入翻前收紧/隔离 limper/价值 3bet、翻后顶对+ 连续拿价值、转牌成顺成花不慢打、第二对/A 高不要连续跟、河牌三同花/四顺大注尊重等剥削规则。保留此前的 120bb 基准与 action_history 要求。
+- **说明**：第 82 手手牌表显示 -47M，但 AI 实际是面对 CO all-in 后弃牌；该笔异常来自历史后手记录，不作为打法错误。测试仍为 46 项通过。
