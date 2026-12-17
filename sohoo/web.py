@@ -96,6 +96,11 @@ class SohooHandler(BaseHTTPRequestHandler):
 
     def _api_get(self, path: str, query: Dict[str, Any]) -> None:
         with SohoDB(self.server.db_path) as db:
+            if path == "/api/bot/status":
+                status = db.get_bot_status()
+                status["label"] = "运行中" if status.get("running") else "已停止"
+                self._send_json(200, status)
+                return
             if path == "/api/overview":
                 data = db.overview()
                 data["meta"] = {

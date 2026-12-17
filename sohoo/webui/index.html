@@ -38,6 +38,15 @@
           <button class="btn ghost" @click="loadOverview()">刷新数据</button>
         </div>
 
+        <div class="bot-status-bar" :class="botStatus.running ? 'running' : 'stopped'">
+          <span class="bot-status-dot"></span>
+          <div class="bot-status-main">
+            <span class="bot-status-label">Bot 运行状态</span>
+            <b x-text="botStatus.running ? '运行中' : '已停止'"></b>
+          </div>
+          <span class="bot-status-meta" x-text="botStatusDetail()"></span>
+        </div>
+
         <div class="stat-grid">
           <div class="stat-card">
             <div class="stat-label">已玩手牌</div>
@@ -194,8 +203,8 @@
                     <td><span class="id-chip" x-text="'#' + hand.id"></span></td>
                     <td class="time" x-text="fmtTime(hand.started_at)"></td>
                     <td><span class="pos" x-text="hand.hero_position || '—'"></span></td>
-                    <td class="cards" x-text="hand.hero_cards || '—'"></td>
-                    <td class="cards board" x-text="hand.board || '—'"></td>
+                    <td class="card-cell"><div class="card-row" x-html="cardHtml(hand.hero_cards, 'sm')"></div></td>
+                    <td class="card-cell"><div class="card-row" x-html="cardHtml(hand.board, 'sm')"></div></td>
                     <td>
                       <div x-text="actionText(hand.last_action)"></div>
                       <div class="subline" x-show="hand.hero_last_action" x-text="actionText(hand.hero_last_action)"></div>
@@ -317,13 +326,16 @@
         <div class="modal-head">
           <div>
             <div class="eyebrow" x-text="'HAND #' + detail.id + ' · ' + fmtTime(detail.started_at)"></div>
-            <h2 x-text="(detail.hero_cards || '—') + ' · ' + (detail.hero_position || '?')"></h2>
+            <h2 class="modal-hand">
+              <span class="card-row" x-html="cardHtml(detail.hero_cards, 'md')"></span>
+              <span class="modal-pos" x-text="'· ' + (detail.hero_position || '?')"></span>
+            </h2>
           </div>
           <button class="icon-btn" @click="closeDetail()">✕</button>
         </div>
         <div class="modal-body">
           <div class="detail-stats">
-            <div><span>公共牌</span><b class="cards" x-text="detail.board || '—'"></b></div>
+            <div><span>公共牌</span><b class="card-row" x-html="cardHtml(detail.board, 'sm')"></b></div>
             <div><span>Hero 盈亏</span><b :class="netClass(detail.hero_net)" x-text="fmtSigned(detail.hero_net)"></b></div>
             <div><span>最终底池</span><b x-text="fmt(detail.final_pot)"></b></div>
             <div><span>动作数</span><b x-text="detail.action_count ?? 0"></b></div>

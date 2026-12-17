@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 import urllib.request
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -134,6 +135,40 @@ class DBV04Tests(unittest.TestCase):
         self.assertEqual(effective_model("deepseek", "deepseek-chat", True), "deepseek-reasoner")
         self.assertEqual(effective_model("qwen", "qwen-plus", True), "qwen-plus")
 
+    def test_bot_runtime_status_lifecycle_and_stale_detection(self):
+        with SohoDB(self.db_path) as db:
+            self.assertFalse(db.get_bot_status()["running"])
+            db.mark_bot_running(12345, level_bb=20000, goal_hands=10, hands_played=2)
+            status = db.get_bot_status()
+            self.assertTrue(status["running"])
+            self.assertEqual(status["pid"], 12345)
+            self.assertEqual(status["level_bb"], 20000)
+            self.assertEqual(status["hands_played"], 2)
+            self.assertLess(status["heartbeat_age_seconds"], 5)
+            db.heartbeat_bot(4)
+            self.assertEqual(db.get_bot_status()["hands_played"], 4)
+            db.mark_bot_stopped(hands_played=5)
+            status = db.get_bot_status()
+            self.assertFalse(status["running"])
+            self.assertEqual(status["state"], "stopped")
+            self.assertEqual(status["hands_played"], 5)
+            # A killed process leaves state=running but no heartbeat.
+            db.mark_bot_running(222, goal_hands=5)
+            old = (datetime.now().astimezone() - timedelta(seconds=60)).isoformat(timespec="seconds")
+            db.conn.execute("UPDATE bot_runtime SET heartbeat_at=? WHERE id=1", (old,))
+            db.conn.commit()
+            status = db.get_bot_status()
+            self.assertFalse(status["running"])
+            self.assertTrue(status["stale"])
+            self.assertGreater(status["heartbeat_age_seconds"], 20)
+
+    def test_card_assets_exist_for_all_52_cards(self):
+        cards_dir = os.path.join(os.path.dirname(__file__), "..", "sohoo", "webui", "cards")
+        cards = [name for name in os.listdir(cards_dir) if name.endswith(".svg")]
+        self.assertEqual(len(cards), 52)
+        with open(os.path.join(cards_dir, "Ts.svg"), encoding="utf-8") as fh:
+            self.assertIn("10", fh.read())
+
     def test_legacy_csv_migration_and_delete(self):
         logs = os.path.join(self.tmp.name, "logs")
         os.makedirs(logs)
@@ -243,6 +278,22 @@ class WebV04Tests(unittest.TestCase):
         status, logs = self._get("/api/logs/tail?max_bytes=1048576")
         self.assertEqual(status, 200)
         self.assertIn("line two", logs["text"])
+        status, bot = self._get("/api/bot/status")
+        self.assertEqual(status, 200)
+        self.assertFalse(bot["running"])
+        self.assertEqual(bot["label"], "已停止")
+        with urllib.request.urlopen(self.base + "/cards/As.svg", timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn(b"<svg", response.read())
+
+    def test_bot_status_endpoint_reflects_running_bot(self):
+        with SohoDB(self.db_path) as db:
+            db.mark_bot_running(9876, level_bb=20000, goal_hands=10, hands_played=3)
+        status, bot = self._get("/api/bot/status")
+        self.assertEqual(status, 200)
+        self.assertTrue(bot["running"])
+        self.assertEqual(bot["label"], "运行中")
+        self.assertEqual(bot["hands_played"], 3)
 
     def test_prompt_settings_models_and_key_masking(self):
         status, prompt = self._get("/api/prompt")
@@ -279,3 +330,69 @@ class WebV04Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BotRuntimeIntegrationTests(unittest.TestCase):
+    def _bot(self, db_path):
+        from sohoo.bot import Bot
+        from sohoo.history import HandHistory
+        from types import SimpleNamespace
+
+        class FakeClicker:
+            total = 0
+            def entropy(self):
+                return 0.0
+
+        class FakeSocial:
+            sent_count = 0
+
+        bot = Bot.__new__(Bot)
+        bot.level_bb = 20000
+        bot.goal_hands = 1
+        bot.social_enabled = True
+        bot.entropy_enabled = True
+        bot.advisor = SimpleNamespace(describe=lambda: "fake-ai")
+        bot.history = HandHistory(db_path, "runtime-test")
+        bot.max_seconds = 5.0
+        bot.hand_count = 0
+        bot._last_heartbeat = 0.0
+        bot._consecutive_errors = 0
+        bot.clicker = FakeClicker()
+        bot.social = FakeSocial()
+        bot.exiting = False
+        bot.done = False
+        bot.switch_min_hands = 30
+        bot.switch_max_hands = 50
+        bot.switch_buyin_multiple = 2.0
+        bot.step = lambda: None
+        return bot
+
+    def test_run_marks_running_then_stopped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = os.path.join(directory, "test.db")
+            bot = self._bot(db_path)
+            seen = []
+
+            def step():
+                seen.append(bot.history.db.get_bot_status())
+                bot.done = True
+
+            bot.step = step
+            bot.run()
+            self.assertTrue(seen and seen[0]["running"])
+            with SohoDB(db_path) as db:
+                status = db.get_bot_status()
+                self.assertFalse(status["running"])
+                self.assertEqual(status["state"], "stopped")
+
+    def test_second_bot_refuses_to_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = os.path.join(directory, "test.db")
+            with SohoDB(db_path) as db:
+                db.mark_bot_running(999999, level_bb=20000, goal_hands=5)
+            bot = self._bot(db_path)
+            self.assertFalse(bot.run())
+            with SohoDB(db_path) as db:
+                status = db.get_bot_status()
+                self.assertTrue(status["running"])
+                self.assertEqual(status["pid"], 999999)

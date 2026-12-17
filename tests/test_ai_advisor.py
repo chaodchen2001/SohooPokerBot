@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -193,6 +194,34 @@ class AIAdvisorTests(unittest.TestCase):
         self.engine.config.thinking = False
         self._call()
         self.assertFalse(self.last_request["body"]["enable_thinking"])
+
+    def test_prompt_is_snapshotted_at_engine_startup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prompt_path = os.path.join(directory, "prompt.md")
+            with open(prompt_path, "w", encoding="utf-8") as fh:
+                fh.write("PROMPT-AT-START")
+            config = AIConfig(
+                api_key_env=self.api_key_env,
+                base_url=self.base_url,
+                model="test-model",
+                prompt_path=prompt_path,
+                timeout=2.0,
+                temperature=0.0,
+                max_tokens=128,
+                cache_seconds=0.0,
+            )
+            old_engine = self.engine
+            try:
+                self.engine = AIDecisionAdvisor(config)
+                with open(prompt_path, "w", encoding="utf-8") as fh:
+                    fh.write("PROMPT-CHANGED-WHILE-RUNNING")
+                self._call()
+                self.assertEqual(
+                    self.last_request["body"]["messages"][0]["content"],
+                    "PROMPT-AT-START",
+                )
+            finally:
+                self.engine = old_engine
 
     def test_json_code_fence_is_accepted(self):
         self.response_content = "```json\n" + self.response_content + "\n```"

@@ -240,4 +240,21 @@ sohoo -l 60k -h 100 -a tight
 - **数据迁移**：`./bin/sohoo migrate --delete` 导入全部旧 `history_*_hands.csv` / `_actions.csv`，校验后删除 CSV/Markdown 对局文件。本次实际迁移 19 个会话、231 手牌、3006 个动作；按确认未回填旧日志里的 AI 决策/token，因此旧手牌的 AI 决策数/token/费用为 0。旧 `.log` 和调试帧保留。
 - **记录变更**：`history.py` 不再创建任何 CSV/Markdown；新数据全部直接写 SQLite。旧 CSV/Markdown 对局数据已删除；说明文档和提示词文件仍保留。
 - **历史数据质量提示**：迁移保留 CSV 原值，未擅自清洗；例如手牌 #89（`hero_net=+699,955,000`，最终底池 225,000）和 #216（`hero_net=-47,045,000`）存在明显的后手/OCR 异常，会把累计盈亏与资金曲线放大。Web 目前原样展示，后续如需可增加异常手牌标记或剔除开关。
-- **测试**：运行 `python3 -m unittest discover -s tests -v`；当前共 60 项通过。
+- **测试**：运行 `python3 -m unittest discover -s tests -v`；v0.4 时共 60 项通过。
+
+### v0.4.1
+#### 版本需求
+- [x] 手牌和公共牌显示为扑克牌图形，并缩小尺寸
+- [x] 首页显示 Bot 运行状态：运行中 / 已停止
+- [x] 明确 Web 与 Bot 同时运行、多个 Bot 同时运行时的并发行为
+
+#### v0.4.1 实现说明
+- **扑克牌图**：`sohoo/webui/cards/` 内生成 52 张 SVG 牌面；历史列表和详情弹窗使用 `<img>` 显示，列表约 `24×34px`、弹窗约 `34×48px`。SVG 由 `scripts/generate_card_svgs.py` 生成，不依赖外部图片包；`webui/cards/*.svg` 已加入 package data。
+- **Bot 运行状态**：`bot_runtime` 表记录 `state/pid/started_at/heartbeat_at/goal_hands/hands_played` 等；Bot 启动时标记 running，主循环每 2 秒写心跳，正常退出/异常退出 finally 标记 stopped。Web 通过 `GET /api/bot/status` 读取，首页 1.5 秒轮询显示“运行中/已停止”；若 `state=running` 但心跳超过 20 秒，视为已停止并提示“心跳超时”。
+- **单实例保护**：Bot 启动前检查同一数据库的 heartbeat；若已有另一个 PID 的 Bot 正在运行，则拒绝启动（避免两个 Bot 抢同一个 iPhone 镜像窗口）。旧版本或被杀死的 Bot 在心跳过期后可重新启动。
+- **并发说明**：
+  - **Web + Bot 可以同时开**：Bot 只写对局/AI 决策/心跳，Web 主要读数据，仅在保存设置/提示词时写；两者共用 SQLite WAL，连接超时 15 秒。
+  - **系统提示词在 Bot 启动时快照**：Web 保存提示词后，当前正在运行的 Bot 不会热切换，下一次启动才使用新提示词；模型/API Key/超时/Token 上限/思考深度同样下次启动生效。
+  - **两个 Bot 同时开**：同一数据库下会拒绝第二个 Bot；如使用不同 `--db` 或不同工作目录绕开检查，仍会争抢同一个镜像窗口，不建议。
+  - **两个 Web 同时开**：默认 8765 端口会冲突，第二个可用 `./bin/sohoo web --port 8766`；两个 Web 同时改设置时以最后一次保存为准。
+- **测试**：运行 `python3 -m unittest discover -s tests -v`；当前共 66 项通过。

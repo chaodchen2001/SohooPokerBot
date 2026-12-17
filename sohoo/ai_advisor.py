@@ -74,6 +74,10 @@ class AIDecisionAdvisor:
         self.prompt_path = config.resolved_prompt_path()
         if not os.path.isfile(self.prompt_path):
             raise AIDecisionError(f"AI system prompt file not found: {self.prompt_path}")
+        # Snapshot the prompt at Bot startup.  The web console saves prompt
+        # edits to the file for the *next* Bot start (as agreed for settings);
+        # reloading it on every decision would make that promise false.
+        self._system_prompt = self._load_system_prompt()
         self.base_url = config.base_url.rstrip("/")
         self.endpoint = (
             self.base_url
@@ -126,7 +130,7 @@ class AIDecisionAdvisor:
                 live_players=live_players,
                 table=table,
             )
-            system_prompt = self._load_system_prompt()
+            system_prompt = self._system_prompt
             state_json = json.dumps(
                 state, ensure_ascii=False, sort_keys=True, separators=(",", ":")
             )
@@ -326,7 +330,7 @@ class AIDecisionAdvisor:
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "sohoo/0.4.0",
+                "User-Agent": "sohoo/0.4.1",
             },
             method="POST",
         )

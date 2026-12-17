@@ -20,6 +20,7 @@ window.dashboard = function () {
     logsPath: '',
     logsTruncated: false,
     logUpdated: '',
+    botStatus: { running: false, state: 'stopped', stale: false, pid: null, started_at: null, goal_hands: null, hands_played: 0 },
     toast: '',
     settings: {
       provider: 'deepseek', models: {}, api_keys: {}, has_api_key: {},
@@ -40,9 +41,12 @@ window.dashboard = function () {
     logTimer: null,
 
     async init() {
-      await Promise.allSettled([this.loadOverview(), this.loadSettings(), this.loadPrompt(), this.loadLogs()]);
+      await Promise.allSettled([this.loadOverview(), this.loadSettings(), this.loadPrompt(), this.loadLogs(), this.loadBotStatus()]);
       this.logTimer = setInterval(() => {
-        if (this.tab === 'home') this.loadLogs();
+        if (this.tab === 'home') {
+          this.loadLogs();
+          this.loadBotStatus();
+        }
       }, 1500);
     },
 
@@ -62,7 +66,30 @@ window.dashboard = function () {
     switchTab(name) {
       this.tab = name;
       if (name === 'history') this.loadHands(1);
-      if (name === 'home') this.$nextTick(() => { if (window.__sohooChart) window.__sohooChart.resize(); });
+      if (name === 'home') {
+        this.loadBotStatus();
+        this.$nextTick(() => { if (window.__sohooChart) window.__sohooChart.resize(); });
+      }
+    },
+
+    async loadBotStatus() {
+      try {
+        this.botStatus = await this.api('/api/bot/status');
+      } catch (e) {
+        // Keep the last known state if a poll fails.
+      }
+    },
+
+    botStatusDetail() {
+      const s = this.botStatus || {};
+      if (s.running) {
+        const hands = (s.goal_hands ? (s.hands_played || 0) + '/' + s.goal_hands : (s.hands_played || 0));
+        const age = s.heartbeat_age_seconds == null ? '—' : s.heartbeat_age_seconds;
+        return 'PID ' + (s.pid || '?') + ' · 手数 ' + hands + ' · 心跳 ' + age + 's 前';
+      }
+      if (s.stale) return '心跳超时（可能异常退出）';
+      if (s.ended_at) return '上次结束 ' + this.fmtTime(s.ended_at);
+      return '当前没有 Bot 进程';
     },
 
     async loadOverview() {
@@ -350,6 +377,29 @@ window.dashboard = function () {
       const n = Number(value || 0);
       return n > 0.5 ? 'positive' : n < -0.5 ? 'negative' : 'neutral';
     },
+    escapeHtml(text) {
+      return String(text == null ? '' : text)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    },
+
+    cardHtml(text, size = 'sm') {
+      const suits = { c: '♣', d: '♦', h: '♥', s: '♠' };
+      const tokens = String(text == null ? '' : text).trim().split(/\s+/).filter(Boolean);
+      if (!tokens.length) return '—';
+      return tokens.map((token) => {
+        const match = token.match(/^(10|[2-9TJQKA])([cdhs])$/i);
+        if (!match) return '<span class="card-unknown">' + this.escapeHtml(token) + '</span>';
+        const rawRank = match[1].toUpperCase();
+        const rank = rawRank === 'T' ? '10' : rawRank;
+        const suit = match[2].toLowerCase();
+        const fileRank = rawRank === '10' ? 'T' : rawRank;
+        const label = rank + suits[suit];
+        return '<img class="card-img ' + size + '" src="/cards/' + fileRank + suit +
+          '.svg" alt="' + label + '" title="' + label + '" loading="lazy">';
+      }).join('');
+    },
+
     showToast(message) {
       this.toast = message;
       setTimeout(() => { this.toast = ''; }, 3500);

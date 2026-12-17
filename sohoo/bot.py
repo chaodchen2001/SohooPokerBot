@@ -143,6 +143,7 @@ class Bot:
         self.last_switch_hand = 0
         self.db_path = db_path or default_db_path()
         self.history = HandHistory(self.db_path, history_stem)
+        self._last_heartbeat = 0.0
         self.clicker = SpatialClicker(seed=seed)
         self.social = SocialManager(enabled=social, seed=seed)
         self.entropy_enabled = entropy
@@ -413,9 +414,39 @@ class Bot:
             self.switch_max_hands,
             self.switch_buyin_multiple,
         )
+        # A second Bot would fight the same iPhone Mirroring window.  Refuse
+        # when another process has a fresh heartbeat for this database.  Web is
+        # only a reader of this state and can stay open safely.
+        existing = self.history.db.get_bot_status()
+        if existing.get("running") and int(existing.get("pid") or -1) != os.getpid():
+            self._log(
+                logging.ERROR,
+                "another Bot is already running (pid=%s, started=%s); refusing to start",
+                existing.get("pid"),
+                existing.get("started_at"),
+            )
+            try:
+                self.history.close()
+            except Exception:
+                pass
+            return False
+        self.history.db.mark_bot_running(
+            os.getpid(),
+            level_bb=self.level_bb,
+            goal_hands=self.goal_hands,
+            hands_played=self.hand_count,
+        )
+        self._last_heartbeat = time.monotonic()
         started = time.monotonic()
         try:
             while not self.done:
+                now_loop = time.monotonic()
+                if now_loop - self._last_heartbeat >= 2.0:
+                    try:
+                        self.history.db.heartbeat_bot(self.hand_count)
+                    except Exception:
+                        LOG.exception("failed to update Bot heartbeat")
+                    self._last_heartbeat = now_loop
                 if time.monotonic() - started > self.max_seconds:
                     self._log(logging.ERROR, "global timeout reached; stopping bot")
                     break
@@ -432,6 +463,10 @@ class Bot:
                     time.sleep(0.8)
                 time.sleep(0.10)
         finally:
+            try:
+                self.history.db.mark_bot_stopped(hands_played=self.hand_count)
+            except Exception:
+                LOG.exception("failed to mark Bot stopped")
             try:
                 self.history.close()
             except Exception:

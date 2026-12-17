@@ -20,6 +20,7 @@ DEFAULT_DB_NAME = "sohoo.db"
 DEFAULT_PROVIDER = "deepseek"
 DEFAULT_TIMEOUT = 4.5
 DEFAULT_MAX_TOKENS = 128
+BOT_STALE_SECONDS = 20.0
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -112,6 +113,19 @@ CREATE TABLE IF NOT EXISTS legacy_migrations (
     migrated_at TEXT,
     hands INTEGER DEFAULT 0,
     actions INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS bot_runtime (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    state TEXT NOT NULL,
+    pid INTEGER,
+    started_at TEXT,
+    heartbeat_at TEXT,
+    ended_at TEXT,
+    level_bb INTEGER,
+    goal_hands INTEGER,
+    hands_played INTEGER DEFAULT 0,
+    error TEXT
 );
 """
 
@@ -217,6 +231,93 @@ class SohoDB:
             "max_tokens": int(self.get_setting("max_tokens", DEFAULT_MAX_TOKENS) or DEFAULT_MAX_TOKENS),
             "thinking": str(self.get_setting("thinking", "0")).lower() in {"1", "true", "yes", "on"},
         }
+
+    # --------------------------------------------------------------- bot status
+    def mark_bot_running(
+        self,
+        pid: int,
+        *,
+        level_bb: Optional[int] = None,
+        goal_hands: Optional[int] = None,
+        hands_played: int = 0,
+        started_at: Optional[str] = None,
+    ) -> None:
+        now = _now_iso()
+        self.conn.execute(
+            "INSERT INTO bot_runtime(id, state, pid, started_at, heartbeat_at, ended_at, "
+            "level_bb, goal_hands, hands_played, error) VALUES(1,'running',?,?,?,NULL,?,?,?,NULL) "
+            "ON CONFLICT(id) DO UPDATE SET state='running', pid=excluded.pid, "
+            "started_at=excluded.started_at, heartbeat_at=excluded.heartbeat_at, ended_at=NULL, "
+            "level_bb=excluded.level_bb, goal_hands=excluded.goal_hands, "
+            "hands_played=excluded.hands_played, error=NULL",
+            (int(pid), started_at or now, now, level_bb, goal_hands, int(hands_played)),
+        )
+        self.conn.commit()
+
+    def heartbeat_bot(self, hands_played: int = 0) -> None:
+        self.conn.execute(
+            "UPDATE bot_runtime SET state='running', heartbeat_at=?, hands_played=? WHERE id=1",
+            (_now_iso(), int(hands_played)),
+        )
+        self.conn.commit()
+
+    def mark_bot_stopped(
+        self,
+        *,
+        hands_played: Optional[int] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        now = _now_iso()
+        row = self.conn.execute("SELECT hands_played FROM bot_runtime WHERE id=1").fetchone()
+        hands = int(hands_played if hands_played is not None else (row["hands_played"] if row else 0) or 0)
+        if row is None:
+            self.conn.execute(
+                "INSERT INTO bot_runtime(id, state, pid, started_at, heartbeat_at, ended_at, "
+                "hands_played, error) VALUES(1,'stopped',NULL,NULL,?,?,?,?)",
+                (now, now, hands, error),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE bot_runtime SET state='stopped', ended_at=?, heartbeat_at=?, "
+                "hands_played=?, error=? WHERE id=1",
+                (now, now, hands, error),
+            )
+        self.conn.commit()
+
+    def get_bot_status(self) -> Dict[str, Any]:
+        row = self.conn.execute("SELECT * FROM bot_runtime WHERE id=1").fetchone()
+        now = datetime.now().astimezone()
+        if row is None:
+            return {
+                "state": "stopped",
+                "running": False,
+                "stale": False,
+                "pid": None,
+                "started_at": None,
+                "heartbeat_at": None,
+                "ended_at": None,
+                "level_bb": None,
+                "goal_hands": None,
+                "hands_played": 0,
+                "error": None,
+                "heartbeat_age_seconds": None,
+            }
+        status = {key: row[key] for key in row.keys()}
+        age = None
+        heartbeat = status.get("heartbeat_at")
+        if heartbeat:
+            try:
+                beat = datetime.fromisoformat(str(heartbeat))
+                if beat.tzinfo is None:
+                    beat = beat.astimezone()
+                age = max(0.0, (now - beat).total_seconds())
+            except ValueError:
+                age = None
+        running = status.get("state") == "running" and age is not None and age <= BOT_STALE_SECONDS
+        status["running"] = bool(running)
+        status["stale"] = bool(status.get("state") == "running" and not running)
+        status["heartbeat_age_seconds"] = round(age, 1) if age is not None else None
+        return status
 
     # ------------------------------------------------------------------ sessions
     def ensure_session(self, source: str, started_at: Optional[str] = None, label: Optional[str] = None) -> int:
