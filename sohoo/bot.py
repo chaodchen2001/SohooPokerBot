@@ -213,7 +213,10 @@ class Bot:
         self.menu_click_at = 0.0
 
         # social / entropy timers
-        self.next_idle_at = time.monotonic() + 10.0
+        # Idle clicks are armed when a hand starts, not when Bot is created:
+        # lobby/level/seat setup can take longer than the first delay, which
+        # previously caused an immediate idle click on entering the table.
+        self.next_idle_at: Optional[float] = None
         self.next_social_retry_at = 0.0
         self.social_sequence = False
         self.social_in_progress = False
@@ -362,6 +365,10 @@ class Bot:
             self._log(logging.INFO, "table switch completed; new hand started")
             self.ui_goal = None
         self.switch_attempts = 0
+        if self.entropy_enabled:
+            # Start this hand's idle clock only after the deal is really in
+            # progress, not while we are still in the lobby/seat prompt.
+            self.next_idle_at = now + self._idle_delay()
         self.social.plan_for_hand(self.hand_count, self.goal_hands)
         if self.hand_count >= self.goal_hands:
             self.final_hand_deadline = now + 240.0
@@ -717,7 +724,7 @@ class Bot:
             if kind is not None:
                 self._do_social(kind, frame, width, height)
                 return
-        if self.entropy_enabled and now >= self.next_idle_at:
+        if self.entropy_enabled and self.next_idle_at is not None and now >= self.next_idle_at:
             self._idle_click(width, height, now)
 
     def _clear_panel_flags(self):
@@ -1791,13 +1798,26 @@ class Bot:
             self.nav_last_click_at = now
 
     # ------------------------------------------------------------------ clicks
+    def _idle_delay(self) -> float:
+        """Return a human-like, non-metronomic delay until the next idle click.
+
+        Most gaps are short-ish, with occasional long pauses.  This avoids the
+        old fixed 10-18s cadence and makes idle clicks less noticeable.
+        """
+        roll = self.rng.random()
+        if roll < 0.70:
+            return self.rng.uniform(12.0, 24.0)
+        if roll < 0.92:
+            return self.rng.uniform(28.0, 48.0)
+        return self.rng.uniform(60.0, 120.0)
+
     def _idle_click(self, width, height, now):
         if not self.at_table or self.hand_count == 0:
-            self.next_idle_at = now + 10.0
+            self.next_idle_at = None
             return
         point = self.clicker.pick_idle_point(SAFE_IDLE_RECTS)
         if point is None:
-            self.next_idle_at = now + 10.0
+            self.next_idle_at = now + self._idle_delay()
             return
         nx, ny = point
         before = self.clicker.entropy()
@@ -1817,4 +1837,4 @@ class Bot:
             after,
             self.clicker.total,
         )
-        self.next_idle_at = now + self.rng.uniform(10.0, 18.0)
+        self.next_idle_at = now + self._idle_delay()

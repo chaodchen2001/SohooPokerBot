@@ -82,21 +82,34 @@ class SpatialClicker:
         pt = self.sobol.random(1)[0]
         return float(pt[0]), float(pt[1])
 
-    def pick_idle_point(self, safe_rects: Sequence[PxRect], candidates: int = 12) -> Optional[Tuple[float, float]]:
+    def pick_idle_point(self, safe_rects: Sequence[PxRect], candidates: int = 24) -> Optional[Tuple[float, float]]:
+        """Pick an idle point without always taking the same maximum-entropy cell.
+
+        Idle clicks are meant to look like a human's incidental clicks.  Using
+        only the single best entropy candidate (plus a Sobol sequence) made
+        startups look repetitive.  Sample the safe rectangles, use uniform
+        random coordinates, then choose randomly among the best few candidates
+        to keep dispersion without producing a fixed/cyclic path.
+        """
         if not safe_rects:
             return None
-        best = None
+        scored = []
         for _ in range(candidates):
             rect = safe_rects[self.rng.randrange(len(safe_rects))]
-            u, v = self._next_sobol()
+            u = self.rng.random()
+            v = self.rng.random()
             x = rect.x0 + u * (rect.x1 - rect.x0)
             y = rect.y0 + v * (rect.y1 - rect.y0)
             e = self._grid_entropy_after(x, y)
-            if best is None or e > best[0]:
-                best = (e, x, y)
-        if best is None:
+            scored.append((e, x, y))
+        if not scored:
             return None
-        return best[1], best[2]
+        scored.sort(key=lambda item: item[0], reverse=True)
+        # Randomly choose among the best few, rather than always the single
+        # highest-entropy point.
+        pool = scored[: min(4, len(scored))]
+        chosen = self.rng.choice(pool)
+        return chosen[1], chosen[2]
 
 
 class SocialManager:
