@@ -243,6 +243,15 @@ class AIDecisionAdvisor:
         big_blind_raw = table.get("big_blind")
         big_blind = float(big_blind_raw) if big_blind_raw is not None else None
         board_cards = [self._card_text(c) for c in board]
+        hero_cards = [self._card_text(c) for c in hero]
+        hero_suited = (
+            len(hero_cards) == 2
+            and hero_cards[0][-1:].lower() == hero_cards[1][-1:].lower()
+        )
+        hero_pair = (
+            len(hero_cards) == 2
+            and hero_cards[0][:-1].upper() == hero_cards[1][:-1].upper()
+        )
         street = {0: "preflop", 3: "flop", 4: "turn", 5: "river"}.get(
             len(board_cards), "unknown"
         )
@@ -261,8 +270,10 @@ class AIDecisionAdvisor:
         return {
             "hand_number": table.get("hand_number"),
             "hero": {
-                "cards": [self._card_text(c) for c in hero],
+                "cards": hero_cards,
                 "position": position,
+                "suited": hero_suited,
+                "pair": hero_pair,
             },
             "board": board_cards,
             "street": street,
@@ -330,7 +341,7 @@ class AIDecisionAdvisor:
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "sohoo/0.4.2",
+                "User-Agent": "sohoo/0.4.3",
             },
             method="POST",
         )

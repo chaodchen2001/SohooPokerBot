@@ -195,6 +195,34 @@ class AIAdvisorTests(unittest.TestCase):
         self._call()
         self.assertFalse(self.last_request["body"]["enable_thinking"])
 
+    def test_state_includes_hero_suited_and_pair_flags(self):
+        def state_for(cards):
+            return self.engine._build_state(
+                hero=[_Card(card) for card in cards],
+                board=[],
+                opponents=1,
+                call_amount=0.0,
+                pot=None,
+                can_raise=True,
+                raise_is_allin=False,
+                after_ratio=0.0,
+                position="BTN",
+                effective_stack=None,
+                my_stack=None,
+                live_players=None,
+                table={},
+            )
+
+        suited = state_for(["As", "Ks"])["hero"]
+        self.assertTrue(suited["suited"])
+        self.assertFalse(suited["pair"])
+        offsuit = state_for(["As", "Kh"])["hero"]
+        self.assertFalse(offsuit["suited"])
+        self.assertFalse(offsuit["pair"])
+        pair = state_for(["Td", "Tc"])["hero"]
+        self.assertFalse(pair["suited"])
+        self.assertTrue(pair["pair"])
+
     def test_prompt_is_snapshotted_at_engine_startup(self):
         with tempfile.TemporaryDirectory() as directory:
             prompt_path = os.path.join(directory, "prompt.md")

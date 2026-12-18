@@ -4,7 +4,7 @@ SohooPokerBot 是一个运行在 macOS 上的本地自动化工具：通过 **iP
 
 > **使用前请阅读**：本项目仅用于学习、个人自动化测试和 play-money 对局。它能模拟真实用户操作 iOS 游戏，可能违反游戏服务条款并导致账号限制；请自行确认并承担风险。项目与游戏厂商、Apple 均无关联，也不提供任何收益保证。
 
-当前版本：`v0.4.2`
+当前版本：`v0.4.3`
 
 ---
 
@@ -267,7 +267,7 @@ python3 -m unittest discover -s tests -v
 python3 scripts/generate_card_svgs.py
 ```
 
-当前测试共 **68 项**。测试覆盖 OCR/位置解析、行动延迟、点击随机化、AI 请求解析、SQLite 迁移、Web API、Bot 状态和并发保护等。
+当前测试共 **69 项**。测试覆盖 OCR/位置解析、行动延迟、点击随机化、AI 请求解析、SQLite 迁移、Web API、Bot 状态和并发保护等。
 
 `scripts/build_templates.py` 用于维护 OCR 模板，需要参考游戏截图 `temp/*.png` 和 `scripts/assets/poll_*.png`；当前检出的工作树不包含这些参考截图。运行程序只需要已提交的 `sohoo/templates/` 预生成模板。`scripts/generate_card_svgs.py` 不依赖这些截图，可直接运行。
 
@@ -324,6 +324,6 @@ DashScope 兼容接口可能不提供 `/models`。可以在模型下拉框中手
 ## 仓库
 
 - GitHub: <https://github.com/chaodchen2001/SohooPokerBot>
-- 当前版本：`v0.4.2`
+- 当前版本：`v0.4.3`
 
 发布时使用的 GitHub Token 仅用于推送本仓库，不是运行本程序的依赖，也不应写入代码或提交到仓库。
