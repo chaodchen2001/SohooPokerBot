@@ -142,7 +142,7 @@ window.dashboard = function () {
                   const p = curve[items[0].dataIndex];
                   return p ? '#' + p.hand_id + ' · ' + this.fmtTime(p.started_at) : '';
                 },
-                label: (item) => '累计 ' + this.fmtSigned(item.parsed.y),
+                label: (item) => '累计 ' + this.money(item.parsed.y, true),
               },
             },
           },
@@ -152,7 +152,7 @@ window.dashboard = function () {
               grid: { color: 'rgba(255,255,255,.06)' },
             },
             y: {
-              ticks: { color: '#a79cc8', callback: (v) => this.fmt(v) },
+              ticks: { color: '#a79cc8', callback: (v) => this.money(v) },
               grid: { color: 'rgba(255,255,255,.06)' },
             },
           },
@@ -354,6 +354,30 @@ window.dashboard = function () {
     },
     fmtInt(value) {
       return this.fmt(value);
+    },
+    money(value, signed = false) {
+      if (value === null || value === undefined || isNaN(Number(value))) return '—';
+      const n = Number(value);
+      if (!isFinite(n)) return '—';
+      const abs = Math.abs(n);
+      const trim = (x, digits) => Number(x.toFixed(digits)).toString();
+      let body;
+      if (abs >= 1e9) {
+        body = trim(abs / 1e9, 2) + 'b';
+      } else if (abs >= 1e6) {
+        body = trim(abs / 1e6, 2) + 'm';
+      } else if (abs >= 1e3) {
+        const k = abs / 1e3;
+        if (Number(k.toFixed(1)) >= 1000) {
+          body = trim(abs / 1e6, 2) + 'm';
+        } else {
+          body = trim(k, 1) + 'k';
+        }
+      } else {
+        body = String(Math.round(abs));
+      }
+      if (n < 0) return '-' + body;
+      return (signed && n > 0 ? '+' : '') + body;
     },
     fmtSigned(value) {
       if (value === null || value === undefined || isNaN(Number(value))) return '—';

@@ -55,7 +55,7 @@
           </div>
           <div class="stat-card">
             <div class="stat-label">累计盈亏</div>
-            <div class="stat-value" :class="netClass(overview.totals.net)" x-text="fmtSigned(overview.totals.net)"></div>
+            <div class="stat-value" :class="netClass(overview.totals.net)" :title="fmtSigned(overview.totals.net)" x-text="money(overview.totals.net, true)"></div>
             <div class="stat-note">按手牌净变化累计</div>
           </div>
           <div class="stat-card">
@@ -212,9 +212,9 @@
                       <div class="subline" x-show="hand.hero_last_action" x-text="actionText(hand.hero_last_action)"></div>
                     </td>
                     <td><span class="na" title="v0.4 暂未接入 solver/equity 计算">N/A</span></td>
-                    <td :class="netClass(hand.hero_net)" x-text="fmtSigned(hand.hero_net)"></td>
+                    <td :class="netClass(hand.hero_net)" :title="fmtSigned(hand.hero_net)" x-text="money(hand.hero_net, true)"></td>
                     <td x-text="hand.ai_decision_count ?? 0"></td>
-                    <td x-text="fmt(hand.final_pot)"></td>
+                    <td :title="fmt(hand.final_pot)" x-text="money(hand.final_pot)"></td>
                   </tr>
                 </template>
                 <tr x-show="!loading && hands.length === 0">
@@ -339,8 +339,8 @@
         <div class="modal-body">
           <div class="detail-stats">
             <div><span>公共牌</span><b class="card-row" x-html="cardHtml(detail.board, 'sm')"></b></div>
-            <div><span>Hero 盈亏</span><b :class="netClass(detail.hero_net)" x-text="fmtSigned(detail.hero_net)"></b></div>
-            <div><span>最终底池</span><b x-text="fmt(detail.final_pot)"></b></div>
+            <div><span>Hero 盈亏</span><b :class="netClass(detail.hero_net)" :title="fmtSigned(detail.hero_net)" x-text="money(detail.hero_net, true)"></b></div>
+            <div><span>最终底池</span><b :title="fmt(detail.final_pot)" x-text="money(detail.final_pot)"></b></div>
             <div><span>动作数</span><b x-text="detail.action_count ?? 0"></b></div>
             <div><span>最后行动</span><b x-text="actionText(detail.last_action)"></b></div>
             <div><span>Hero 最后</span><b x-text="actionText(detail.hero_last_action)"></b></div>
@@ -375,8 +375,8 @@
                       <span class="seq" x-text="'#' + a.seq"></span>
                       <span class="who" x-text="a.seat + (a.is_hero ? ' (Hero)' : '') + ' · ' + (a.position || '?')"></span>
                       <span class="act" x-text="a.raw_action || a.action"></span>
-                      <span class="amt" x-text="a.amount ? fmt(a.amount) : ''"></span>
-                      <span class="stack" x-text="a.stack_after ? '后手 ' + fmt(a.stack_after) : ''"></span>
+                      <span class="amt" :title="a.amount ? fmt(a.amount) : ''" x-text="a.amount ? money(a.amount) : ''"></span>
+                      <span class="stack" :title="a.stack_after ? fmt(a.stack_after) : ''" x-text="a.stack_after ? '后手 ' + money(a.stack_after) : ''"></span>
                     </div>
                   </template>
                 </div>
