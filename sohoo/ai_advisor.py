@@ -2,7 +2,7 @@
 
 The model returns the executable action, one of the game's bet presets for a
 raise, and a short human-readable reason.  The reason is only for logging and
-review; larger fields (equity, share, pot odds, opponents) are not requested.
+review; larger analysis fields are not requested.
 All strategy text lives in the editable system-prompt file.
 """
 from __future__ import annotations
@@ -205,20 +205,6 @@ class AIDecisionAdvisor:
                 pass
         return str(card)
 
-    @staticmethod
-    def _pot_odds(
-        call: Optional[float], pot: Optional[float], big_blind: Optional[float]
-    ) -> Optional[float]:
-        if call is None or call <= 0:
-            return None
-        if pot is not None and pot > 0:
-            pot_est = float(pot)
-        elif big_blind is not None and big_blind > 0:
-            pot_est = max(float(call) * 2.0 + 2.0 * float(big_blind), float(call) * 2.0)
-        else:
-            pot_est = float(call) * 2.0
-        return float(call) / (pot_est + float(call))
-
     def _build_state(
         self,
         *,
@@ -279,10 +265,6 @@ class AIDecisionAdvisor:
             "street": street,
             "pot": pot_val,
             "call_amount": call if call_amount is not None else None,
-            "pot_odds": self._pot_odds(call, pot_val, big_blind),
-            "share": 1.0 / (opponents + 1),
-            "opponents": opponents,
-            "live_players": int(live_players) if live_players is not None else None,
             "can_raise": bool(can_raise),
             "raise_is_allin": bool(raise_is_allin),
             "available_actions": list(available),
@@ -341,7 +323,7 @@ class AIDecisionAdvisor:
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "sohoo/0.4.3",
+                "User-Agent": "sohoo/0.4.4",
             },
             method="POST",
         )

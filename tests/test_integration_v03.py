@@ -267,6 +267,8 @@ class IntegrationTests(unittest.TestCase):
         )
         self.assertEqual(state["action_history"], path)
         self.assertEqual(state["board"], ["7s", "Kh", "Kd", "2d", "3d"])
+        for removed in ("pot_odds", "share", "opponents", "live_players"):
+            self.assertNotIn(removed, state)
 
 
 if __name__ == "__main__":
